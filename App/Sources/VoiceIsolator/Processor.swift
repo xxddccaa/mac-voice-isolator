@@ -9,6 +9,8 @@ struct ProcessingOptions: Equatable {
     var onlyMyVoice = false     // VoxLock, needs a voice sample
     var chunkMs = 40
     var outputGainDB: Float = 0
+    var verifySpeaker = false
+    var verificationThreshold: Float = 0.35
 }
 
 /// Model files shipped inside the app bundle.
@@ -16,6 +18,7 @@ struct ModelFiles {
     let noise: URL
     let voxEnroll: URL
     let voxChunk: URL
+    let speaker: URL
 
     static func inBundle() -> ModelFiles? {
         guard let base = Bundle.main.resourceURL?.appendingPathComponent("Models") else { return nil }
@@ -26,7 +29,8 @@ struct ModelFiles {
         let files = ModelFiles(
             noise: base.appendingPathComponent("dpdfnet2_48khz_hr.onnx"),
             voxEnroll: base.appendingPathComponent("voxlock/enroll.onnx"),
-            voxChunk: base.appendingPathComponent("voxlock/chunk_int8.onnx"))
+            voxChunk: base.appendingPathComponent("voxlock/chunk_int8.onnx"),
+            speaker: base.appendingPathComponent("speaker-campplus.onnx"))
         let fm = FileManager.default
         guard fm.fileExists(atPath: files.noise.path),
               fm.fileExists(atPath: files.voxEnroll.path),
@@ -36,12 +40,6 @@ struct ModelFiles {
     }
 }
 
-/// Runs the AI models between the two realtime callbacks, on two threads so
-/// the two models' costs do not add up on one core:
-///
-///   mic ring --[noise thread: resample, DPDFNet]--> voice ring
-///   voice ring --[voice thread: VoxLock or pass-through, gain]--> out ring
-///
 /// Each ring has exactly one writer and one reader. The voice thread is the
 /// only writer of the out ring, also while "Only my voice" is off.
 final class Processor {
@@ -98,10 +96,14 @@ final class Processor {
         /// Times the voice stage threw away a stale backlog.
         var backlogDrops = 0
         var voiceActive = false
+        var speakerScore: Float?
+        var speakerAccepted = false
+        var hasQueuedSpeech = false
     }
 
     private let io: UnsafeMutablePointer<vi_io>
     private let inputRate: Double
+    private let handsFree: Bool
     private let models: ModelFiles?
     private let voiceRing: OpaquePointer
     private let voiceWakeup = DispatchSemaphore(value: 0)
@@ -133,6 +135,9 @@ final class Processor {
     private var voiceChunks = 0
     private var backlogDrops = 0
     private var voiceActiveNow = false
+    private var speakerScore: Float?
+    private var speakerAccepted = false
+    private var framesAfterSpeech: Int?
 
     // Enrollment capture.
     private var captureTarget = 0
@@ -140,9 +145,10 @@ final class Processor {
     private var captureCompletion: (([Float]) -> Void)?
     private var captureProgress: ((Double) -> Void)?
 
-    init(io: UnsafeMutablePointer<vi_io>, inputRate: Double, models: ModelFiles?) {
+    init(io: UnsafeMutablePointer<vi_io>, inputRate: Double, models: ModelFiles?, handsFree: Bool = false) {
         self.io = io
         self.inputRate = inputRate
+        self.handsFree = handsFree
         self.models = models
         // ~2.7 s; the backlog limit trips long before it fills.
         voiceRing = vi_ring_create(Self.rate * 2)!
@@ -198,7 +204,8 @@ final class Processor {
                      worstVoiceCall: worstVoiceCall,
                      voiceChunks: voiceChunks,
                      backlogDrops: backlogDrops,
-                     voiceActive: voiceActiveNow)
+                     voiceActive: voiceActiveNow, speakerScore: speakerScore, speakerAccepted: speakerAccepted,
+                     hasQueuedSpeech: framesAfterSpeech.map { vi_ring_available(io.pointee.out_ring) > $0 } ?? false)
     }
 
     /// Records `seconds` of the (noise-reduced) mic signal for voice enrollment.
@@ -262,6 +269,7 @@ final class Processor {
         let inResampler: StreamResampler? =
             inputRate == Double(Self.rate) ? nil : StreamResampler(from: inputRate, to: Double(Self.rate))
         var noise: StreamingDenoiser?
+        var inputStandby = VoiceStandby()
         var dryMix = DelayedDryMix(gain: Self.noiseDryGain, delay: StreamingDenoiser.noiseModelDelaySamples,
                                    speechGated: true)
         var opts = ProcessingOptions()
@@ -295,6 +303,7 @@ final class Processor {
                 if o.removeNoise != opts.removeNoise {
                     noise?.reset()
                     dryMix.reset()
+                    inputStandby = VoiceStandby()
                 }
                 opts = o
                 seenOptions = ov
@@ -322,9 +331,23 @@ final class Processor {
                 consumed += chunk
 
                 let started = DispatchTime.now().uptimeNanoseconds
-                if opts.enabled, opts.removeNoise, let noise {
-                    dryMix.push(out)
-                    out = dryMix.mix(noise.process(out, sampleRate: Self.rate))
+                if opts.enabled, opts.removeNoise {
+                    if let noise {
+                        if handsFree, case .wake(let preRoll) = inputStandby.step(out) {
+                            noise.reset()
+                            dryMix.reset()
+                            dryMix.push(preRoll)
+                            _ = dryMix.mix(noise.process(preRoll, sampleRate: Self.rate))
+                        }
+                        dryMix.push(out)
+                        out = dryMix.mix(noise.process(out, sampleRate: Self.rate))
+                    } else if opts.verifySpeaker {
+                        out = [Float](repeating: 0, count: chunk)
+                    }
+                }
+                for index in out.indices {
+                    let value = out[index]
+                    out[index] = value.isFinite ? min(1, max(-1, value)) : 0
                 }
                 // Enrollment records exactly what the voice model will hear.
                 feedCapture(out)
@@ -351,10 +374,12 @@ final class Processor {
     final class VoiceEngine {
         let model: StreamingDenoiser
         let upsampler: StreamResampler
+        let verifier: SpeakerVerifier?
 
-        init(model: StreamingDenoiser, upsampler: StreamResampler) {
+        init(model: StreamingDenoiser, upsampler: StreamResampler, verifier: SpeakerVerifier?) {
             self.model = model
             self.upsampler = upsampler
+            self.verifier = verifier
         }
 
         func reset() {
@@ -391,13 +416,20 @@ final class Processor {
         // rest (up to ~450 ms measured): get them out of the way.
         let silence = [Float](repeating: 0, count: minVoiceChunkMs * rate / 1000)
         for _ in 0..<4 { _ = d.process(silence, sampleRate: rate) }
-        let engine = VoiceEngine(model: d, upsampler: up)
+        let verifier = SpeakerVerifier(model: m.speaker, sample: sample)
+        let engine = VoiceEngine(model: d, upsampler: up, verifier: verifier)
         engine.reset()
         return engine
     }
 
     private func runVoiceStage() {
-        defer { done.signal() }
+        let verification = VoiceVerificationStage(wake: voiceWakeup)
+        var activity = VerifiedSpeech()
+        var standby = VoiceStandby()
+        defer {
+            verification.reset()
+            done.signal()
+        }
 
         var engine: VoiceEngine?
         var engineVersion = -1      // voice sample version `engine` was built for
@@ -410,6 +442,7 @@ final class Processor {
         var seenRetry = -1
         var pacedChunk = -1
         var wasActive = false
+        var activeThreshold: Float?
         var recentWork: [Double] = []   // seconds per chunk, newest last
 
         let readCapacity = 16384
@@ -418,6 +451,25 @@ final class Processor {
         pending.reserveCapacity(Self.rate)
         var loadEMA = 0.0
         var worst = 0.0
+
+        func deliverVerified(_ engine: VoiceEngine, wait: Bool) {
+            guard let result = verification.take(wait: wait), !result.samples.isEmpty else { return }
+            let samples = engine.upsampler.process(result.samples)
+            lock.lock()
+            defer { lock.unlock() }
+            guard running, engineVersion == voiceSampleVersion, options.enabled, options.verifySpeaker,
+                  options.verificationThreshold == activeThreshold else { return }
+            speakerScore = result.score
+            speakerAccepted = result.isOpen
+            let written = write(samples, gainDB: options.outputGainDB)
+            if handsFree && written > 0 {
+                if activity.detected(result.samples) {
+                    framesAfterSpeech = 0
+                } else {
+                    framesAfterSpeech? += written
+                }
+            }
+        }
 
         while true {
             lock.lock()
@@ -434,7 +486,7 @@ final class Processor {
             lock.unlock()
             if !keepGoing { break }
 
-            let wanted = opts.enabled && opts.onlyMyVoice && vs != nil
+            let wanted = opts.enabled && (opts.onlyMyVoice || opts.verifySpeaker) && vs != nil
 
             let now = DispatchTime.now()
             if retry != seenRetry {
@@ -475,12 +527,11 @@ final class Processor {
                 engineVersion = -1
             }
 
-            // Until the model for the current sample is ready, an older one
-            // (previous sample) keeps running, else audio passes through.
             if fallback && now >= retryAt {
                 fallback = false   // try again; the speed check decides afresh
             }
-            let voiceActive = wanted && engine != nil && !fallback
+            let missingVerifier = opts.verifySpeaker && engineVersion == vv && engine?.verifier == nil
+            let voiceActive = wanted && engine != nil && engineVersion == vv && !fallback && !missingVerifier
             if voiceActive {
                 if activeSince == nil { activeSince = now }
                 if let since = activeSince,
@@ -490,8 +541,14 @@ final class Processor {
             } else {
                 activeSince = nil
             }
-            if voiceActive && !wasActive {
-                engine?.reset()
+            let threshold = opts.verifySpeaker ? opts.verificationThreshold : nil
+            let resetVoice = voiceActive != wasActive || activeThreshold != threshold
+            if resetVoice {
+                verification.reset()
+                activity = VerifiedSpeech()
+                standby = VoiceStandby()
+                activeThreshold = threshold
+                if voiceActive { engine?.reset() }
                 recentWork.removeAll()
             }
             wasActive = voiceActive
@@ -506,6 +563,12 @@ final class Processor {
             lock.lock()
             voiceFallback = fallback
             voiceActiveNow = voiceActive
+            if missingVerifier { voiceError = "声纹模型不可用，已静音。请重新录入声音或检查模型文件。" }
+            if resetVoice || !voiceActive || !opts.verifySpeaker {
+                speakerScore = nil
+                speakerAccepted = false
+                framesAfterSpeech = nil
+            }
             lock.unlock()
 
             _ = voiceWakeup.wait(timeout: .now() + .milliseconds(20))
@@ -516,12 +579,24 @@ final class Processor {
             let queued = vi_ring_available(voiceRing)
             if Double(queued + pending.count) / Double(Self.rate) > Self.voiceBacklogLimitSeconds {
                 pending.removeAll(keepingCapacity: true)
+                if opts.verifySpeaker {
+                    verification.reset()
+                    activity = VerifiedSpeech()
+                    standby = VoiceStandby()
+                    engine?.reset()
+                }
                 _ = vi_ring_discard(voiceRing, queued - min(queued, chunk))
                 lock.lock()
                 backlogDrops += 1
+                speakerScore = nil
+                speakerAccepted = false
+                framesAfterSpeech = nil
                 lock.unlock()
             }
 
+            if voiceActive, opts.verifySpeaker, let engine {
+                deliverVerified(engine, wait: false)
+            }
             let n = vi_ring_read(voiceRing, &readBuffer, readCapacity)
             if n > 0 { pending.append(contentsOf: readBuffer[0..<n]) }
             if pending.isEmpty { continue }
@@ -533,10 +608,40 @@ final class Processor {
                     let block = Array(pending[consumed..<consumed + chunk])
                     consumed += chunk
                     let started = DispatchTime.now().uptimeNanoseconds
+                    if handsFree && opts.verifySpeaker {
+                        switch standby.step(block) {
+                        case .suspend:
+                            deliverVerified(engine, wait: true)
+                            verification.reset()
+                            activity = VerifiedSpeech()
+                            engine.reset()
+                            recentWork.removeAll()
+                            fallthrough
+                        case .sleep:
+                            lock.lock()
+                            speakerScore = nil
+                            speakerAccepted = false
+                            let written = write([Float](repeating: 0, count: chunk), gainDB: 0)
+                            framesAfterSpeech? += written
+                            lock.unlock()
+                            loadEMA *= 0.9
+                            continue
+                        case .wake(let preRoll):
+                            _ = engine.model.process(preRoll, sampleRate: Self.rate)
+                        case .process:
+                            break
+                        }
+                    }
                     let isolated = engine.model.process(block, sampleRate: Self.rate)
                     if extraDelay > 0 { Thread.sleep(forTimeInterval: extraDelay) }
-                    let out = isolated.isEmpty ? [] : engine.upsampler.process(isolated)
-                    write(out, gainDB: opts.outputGainDB)
+                    if opts.verifySpeaker {
+                        deliverVerified(engine, wait: true)
+                        verification.submit(isolated, threshold: opts.verificationThreshold) { [verifier = engine.verifier] in
+                            verifier?.score($0)
+                        }
+                    } else {
+                        write(engine.upsampler.process(isolated), gainDB: opts.outputGainDB)
+                    }
                     let elapsed = Double(DispatchTime.now().uptimeNanoseconds - started) / 1e9
                     loadEMA = loadEMA * 0.9 + elapsed / (Double(chunk) / Double(Self.rate)) * 0.1
                     worst = max(worst, elapsed)
@@ -553,8 +658,6 @@ final class Processor {
                 let chunkSeconds = Double(chunk) / Double(Self.rate)
                 if recentWork.count == Self.voiceSpeedWindowChunks, recentWork.reduce(0, +) > audio,
                    recentWork.filter({ $0 > chunkSeconds }).count * 2 >= recentWork.count {
-                    // Can't keep up: pause the voice model and send what is
-                    // queued straight through so the call stays live.
                     fallback = true
                     let wait = min(firstRetryWait * pow(2, Double(retryDoublings)), Self.fallbackRetryMaxSeconds)
                     retryAt = .now() + wait
@@ -564,7 +667,8 @@ final class Processor {
                     lock.unlock()
                 }
             } else {
-                write(pending, gainDB: opts.enabled ? opts.outputGainDB : 0)
+                let output = opts.verifySpeaker ? [Float](repeating: 0, count: pending.count) : pending
+                write(output, gainDB: opts.enabled ? opts.outputGainDB : 0)
                 pending.removeAll(keepingCapacity: true)
                 loadEMA *= 0.9
             }
@@ -576,13 +680,14 @@ final class Processor {
         }
     }
 
-    private func write(_ samples: [Float], gainDB: Float) {
-        guard !samples.isEmpty else { return }
+    @discardableResult
+    private func write(_ samples: [Float], gainDB: Float) -> Int {
+        guard !samples.isEmpty else { return 0 }
         // Always clamp to full scale: loud speech plus the noise floor's dry
         // mix can peak slightly above 1.0, which call apps would clip harshly.
         let g: Float = gainDB != 0 ? powf(10, gainDB / 20) : 1
         let out = samples.map { max(-1, min(1, $0 * g)) }
-        _ = out.withUnsafeBufferPointer { vi_ring_write(io.pointee.out_ring, $0.baseAddress, $0.count) }
+        return out.withUnsafeBufferPointer { vi_ring_write(io.pointee.out_ring, $0.baseAddress, $0.count) }
     }
 
     /// Output cushion sized to the blocks that arrive in the out ring, plus
@@ -595,7 +700,7 @@ final class Processor {
         let tenMs = UInt32(Self.rate / 100)
         let prime = c * 2 + tenMs
         let target = c * 3 + tenMs
-        let maxSamples = c * 3 + tenMs * 12
+        let maxSamples = handsFree ? tenMs * 380 : c * 3 + tenMs * 12
         // The output callback reads these while we write them. Order the
         // stores so it never sees target above max (vi_io_pull_output also
         // guards against that).

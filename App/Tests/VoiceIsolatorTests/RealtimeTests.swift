@@ -161,6 +161,56 @@ final class RealtimeTests: XCTestCase {
         XCTAssertTrue(a === b, "the same sample was loaded twice")
     }
 
+    func testVerifiedModeMutesWithoutEnrollment() {
+        let harness = Harness(models: models, voiceSample: voiceSample, verifySpeaker: true)
+        harness.processor.update(voiceSample: nil)
+        harness.capture = true
+        defer { harness.stop() }
+        _ = harness.run(input: speech, seconds: 2)
+        XCTAssertGreaterThan(harness.captured.count, Self.rate)
+        XCTAssertTrue(harness.captured.allSatisfy { $0 == 0 })
+    }
+
+    func testHandsFreeRecoversAfterQuietStandby() throws {
+        try warmUp()
+        let harness = Harness(models: models, voiceSample: voiceSample, verifySpeaker: true, handsFree: true)
+        defer { harness.stop() }
+        let phrase = Array(speech.prefix(4 * Self.rate))
+        let silence = [Float](repeating: 0, count: 3 * Self.rate)
+        harness.capture = true
+        _ = harness.run(input: phrase + silence + phrase + silence, seconds: 14)
+        let stats = harness.processor.currentStats()
+        XCTAssertNil(stats.modelError)
+        XCTAssertFalse(stats.voiceFallback)
+        XCTAssertEqual(stats.backlogDrops, 0)
+        let middle = 7 * Self.rate
+        func activeFrames(_ signal: ArraySlice<Float>) -> Int {
+            var count = 0
+            for offset in stride(from: signal.startIndex, through: signal.endIndex - Self.tick, by: Self.tick) {
+                let energy = signal[offset..<offset + Self.tick].reduce(Float.zero) { $0 + $1 * $1 }
+                if energy >= Float(Self.tick) * 0.000025 { count += 1 }
+            }
+            return count
+        }
+        let first = activeFrames(harness.captured.prefix(middle))
+        let second = activeFrames(harness.captured.dropFirst(middle))
+        XCTAssertGreaterThan(first, 100)
+        XCTAssertGreaterThanOrEqual(second, first - 30)
+    }
+
+    func testVerifiedModeMutesWhenVoiceModelFallsBehind() throws {
+        try warmUp()
+        let harness = Harness(models: models, voiceSample: voiceSample, verifySpeaker: true)
+        defer { harness.stop() }
+        harness.processor.setExtraVoiceDelayForTesting(0.12)
+        _ = harness.run(input: speech, seconds: 6)
+        XCTAssertTrue(harness.processor.currentStats().voiceFallback)
+        harness.capture = true
+        _ = harness.run(input: speech, seconds: 2)
+        XCTAssertGreaterThan(harness.captured.count, Self.rate)
+        XCTAssertTrue(harness.captured.allSatisfy { $0 == 0 })
+    }
+
     /// A busy spell that ends: the fallback retries by itself, no toggling.
     func testFallbackRetriesAutomatically() throws {
         try warmUp()   // other tests replace the cached engine; don't time a cold load
@@ -233,9 +283,11 @@ final class RealtimeTests: XCTestCase {
         private var position = 0
         private let inputTick: Int
 
-        init(models: ModelFiles, voiceSample: [Float], inputRate: Int = RealtimeTests.rate) {
+        init(models: ModelFiles, voiceSample: [Float], inputRate: Int = RealtimeTests.rate,
+             verifySpeaker: Bool = false, handsFree: Bool = false) {
             inputTick = inputRate / 100
-            processor = Processor(io: io, inputRate: Double(inputRate), models: models)
+            processor = Processor(io: io, inputRate: Double(inputRate), models: models, handsFree: handsFree)
+            options.verifySpeaker = verifySpeaker
             processor.update(options: options)
             processor.update(voiceSample: voiceSample)
             processor.start()

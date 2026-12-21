@@ -2,7 +2,7 @@
 # Downloads everything the build needs. Run once; the app itself never goes online.
 #   - libASPL (MIT), for the virtual microphone driver
 #   - sherpa-onnx v2.0.3 static libraries for macOS arm64 (Apache-2.0)
-#   - DPDFNet noise model and VoxLock voice isolation model (Apache-2.0)
+#   - DPDFNet, VoxLock and CAM++ speaker verification models (Apache-2.0)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 ROOT="$PWD"
@@ -13,6 +13,8 @@ SHERPA_SHA="02d0059b66a8fcd20d711962943b37b59b499536077e6c3a42bb64c3d750455f"
 MODELS_URL="https://github.com/k2-fsa/sherpa-onnx/releases/download/speech-enhancement-models"
 DPDFNET_SHA="0b399f8a58dc4d70d8cd97541f5c39869406145193b957d00a03b66070944928"
 VOXLOCK_SHA="bcb947f9e8676d3e963f6048b0088505c84f0843bfdc88cb26dde3264d81570b"
+SPEAKER_URL="https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx"
+SPEAKER_SHA="53cab20ba8f2eb2f6e2d89ecc18e88ef3222169b61b4419cbc13666744a4574b"
 
 TMP="$ROOT/.downloads"
 mkdir -p "$TMP"
@@ -46,6 +48,7 @@ fi
 
 # Models
 mkdir -p App/Vendor/models/voxlock
+fetch "$SPEAKER_URL" App/Vendor/models/speaker-campplus.onnx "$SPEAKER_SHA"
 fetch "$MODELS_URL/dpdfnet2_48khz_hr.onnx" App/Vendor/models/dpdfnet2_48khz_hr.onnx "$DPDFNET_SHA"
 if [[ ! -f App/Vendor/models/voxlock/chunk_int8.onnx ]]; then
   fetch "$MODELS_URL/sherpa-onnx-voxlock-int8.tar.bz2" "$TMP/sherpa-onnx-voxlock-int8.tar.bz2" "$VOXLOCK_SHA"

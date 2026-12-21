@@ -23,12 +23,14 @@ final class AudioPipeline {
     private let io: UnsafeMutablePointer<vi_io>
     private var inputUnit: AudioUnit?
     private var outputUnit: AudioUnit?
+    private var deferredOutput = false
+    private var outputStarted = false
+    private var previewBuffer = [Float](repeating: 0, count: 16384)
     private(set) var processor: Processor?
     private(set) var inputDevice: AudioDevice?
 
     init() {
-        // ~1.3 s of headroom in each ring; at most 8192 frames per mic callback.
-        io = vi_io_create(65536, 65536, 8192)!
+        io = vi_io_create(65536, 262144, 8192)!
     }
 
     deinit {
@@ -39,27 +41,54 @@ final class AudioPipeline {
     var isRunning: Bool { processor != nil }
 
     func start(input: AudioDevice, output: AudioDevice, models: ModelFiles?,
-               options: ProcessingOptions, voiceSample: [Float]?) throws {
+               options: ProcessingOptions, voiceSample: [Float]?, localOnly: Bool = false,
+               handsFree: Bool = false) throws {
         stop()
         vi_io_reset(io)
+        deferredOutput = handsFree
 
         do {
             let inRate = try makeInputUnit(device: input.id)
-            try makeOutputUnit(device: output.id)
+            try check(AudioOutputUnitStart(inputUnit!), "starting the microphone")
+            if !localOnly { try makeOutputUnit(device: output.id) }
 
-            let processor = Processor(io: io, inputRate: inRate, models: models)
+            let processor = Processor(io: io, inputRate: inRate, models: models, handsFree: handsFree)
             processor.update(options: options)
             processor.update(voiceSample: voiceSample)
             processor.start()
             self.processor = processor
             inputDevice = input
 
-            try check(AudioOutputUnitStart(outputUnit!), "starting the virtual mic")
-            try check(AudioOutputUnitStart(inputUnit!), "starting the microphone")
+            if !localOnly && !handsFree { try startOutput() }
         } catch {
             stop()
             throw error
         }
+    }
+
+    func keepPreRoll() {
+        guard deferredOutput, !outputStarted else { return }
+        let available = vi_ring_available(io.pointee.out_ring)
+        let keep = Processor.rate * 240 / 1000
+        if available > keep { _ = vi_ring_discard(io.pointee.out_ring, available - keep) }
+    }
+
+    func startOutput() throws {
+        guard let outputUnit else { throw PipelineError.noVirtualMic }
+        guard !outputStarted else { return }
+        try check(AudioOutputUnitStart(outputUnit), "starting the virtual mic")
+        outputStarted = true
+    }
+
+    func closeDictationOutput() throws {
+        guard deferredOutput, let outputUnit else { return }
+        if outputStarted {
+            try check(AudioOutputUnitStop(outputUnit), "stopping the virtual mic")
+            outputStarted = false
+        }
+        vi_ring_clear(io.pointee.out_ring)
+        io.pointee.primed = false
+        _ = vi_io_take_output_peak(io)
     }
 
     func stop() {
@@ -75,6 +104,8 @@ final class AudioPipeline {
         }
         inputUnit = nil
         outputUnit = nil
+        deferredOutput = false
+        outputStarted = false
         io.pointee.input_unit = nil
         processor?.stop()
         processor = nil
@@ -82,7 +113,15 @@ final class AudioPipeline {
     }
 
     func takeLevels() -> (input: Float, output: Float) {
-        (vi_io_take_input_peak(io), vi_io_take_output_peak(io))
+        let input = vi_io_take_input_peak(io)
+        if outputUnit == nil, isRunning {
+            let count = previewBuffer.withUnsafeMutableBufferPointer { buffer in
+                vi_ring_read(io.pointee.out_ring, buffer.baseAddress, buffer.count)
+            }
+            let peak = previewBuffer.prefix(count).reduce(Float.zero) { max($0, abs($1)) }
+            return (input, peak)
+        }
+        return (input, vi_io_take_output_peak(io))
     }
 
     var underruns: UInt32 { io.pointee.underruns }

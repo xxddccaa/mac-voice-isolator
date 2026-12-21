@@ -14,8 +14,8 @@ body:
     attributes:
       label: Steps to reproduce
       placeholder: |
-        1. Turn on "Only my voice"
-        2. Join a Zoom call with Voice Isolator Microphone selected
+        1. Select a filter mode and state whether hands-free dictation is enabled
+        2. Select Voice Isolator Microphone in the receiving app
         3. ...
   - type: input
     id: macos
@@ -40,5 +40,5 @@ body:
     id: logs
     attributes:
       label: Build output or error message
-      description: For build problems, paste the full output of scripts/build.sh.
+      description: Include only relevant errors. Remove personal paths and dictation text. Never attach voice samples or input method settings.
       render: shell

@@ -31,6 +31,6 @@
 	<key>NSHumanReadableCopyright</key>
 	<string>Copyright (c) Prompt Digital</string>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>Mac Voice Isolator listens to your microphone to remove background noise and other voices before passing your voice to call apps. Audio never leaves your Mac.</string>
+	<string>本应用在本机降噪和核验声纹。启用免按键听写后，在微信输入法的普通输入框中持续听音。接收虚拟麦克风的应用可能联网处理音频。</string>
 </dict>
 </plist>

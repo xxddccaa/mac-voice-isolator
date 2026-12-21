@@ -8,3 +8,11 @@ App/Vendor/
 App/.build/
 App/.swiftpm/
 /tmp/
+*.f32
+*.pcm
+*.wav
+*.aif
+*.aiff
+*.m4a
+*.caf
+*.onnx

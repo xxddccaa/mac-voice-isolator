@@ -10,6 +10,7 @@ downloads, and release builds include, the following third-party components.
 | [ONNX Runtime](https://github.com/microsoft/onnxruntime) (bundled in sherpa-onnx) | Neural network inference | MIT, Copyright (c) Microsoft Corporation |
 | [DPDFNet](https://github.com/ceva-ip/DPDFNet) (`dpdfnet2_48khz_hr.onnx`) | Background noise removal model | Apache-2.0 |
 | [VoxLock](https://github.com/arbazsiddiqui/voxlock) (`enroll.onnx`, `chunk_int8.onnx`) | Target-speaker voice isolation model | Apache-2.0 |
+| [3D-Speaker CAM++](https://www.modelscope.cn/models/iic/speech_campplus_sv_zh_en_16k-common_advanced) (`speaker-campplus.onnx`, distributed by sherpa-onnx) | Local speaker verification | Apache-2.0 |
 | `sherpa-onnx-c-api.h` (vendored in `App/Sources/CSherpaOnnx`) | C API header | Apache-2.0 |
 
 ## VoxLock NOTICE

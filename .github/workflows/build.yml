@@ -6,6 +6,9 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   build:
     runs-on: macos-15   # Apple Silicon runner
@@ -27,12 +30,8 @@ jobs:
           xcodebuild -version
           swift --version
 
-      - name: Ring buffer test
-        run: |
-          cc -std=c11 -O2 -Wall -I App/Sources/CAudioIO/include \
-            Tests/ring_test.c App/Sources/CAudioIO/CAudioIO.c \
-            -framework AudioToolbox -o /tmp/ring_test
-          /tmp/ring_test
+      - name: Audio, verification and hands-free tests
+        run: bash scripts/test.sh
 
       - name: Build driver and app
         run: scripts/build.sh

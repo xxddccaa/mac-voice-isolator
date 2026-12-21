@@ -1,120 +1,68 @@
-<p align="center">
-  <img src="docs/icon.png" width="128" height="128" alt="Mac Voice Isolator icon">
-</p>
+<p align="center"><img src="docs/icon.png" width="112" height="112" alt="Mac Voice Isolator"></p>
 
-<h1 align="center">Mac Voice Isolator</h1>
+# Mac Voice Isolator · 微信输入法免按键听写
 
-<p align="center">
-  <a href="https://github.com/ilirhushi/mac-voice-isolator/actions/workflows/build.yml"><img src="https://github.com/ilirhushi/mac-voice-isolator/actions/workflows/build.yml/badge.svg" alt="Build"></a>
-  <a href="https://github.com/ilirhushi/mac-voice-isolator/releases/latest"><img src="https://img.shields.io/github/v/release/ilirhushi/mac-voice-isolator?label=download" alt="Latest release"></a>
-  <img src="https://img.shields.io/badge/macOS-13%2B%20%C2%B7%20Apple%20Silicon-black?logo=apple" alt="macOS 13+, Apple Silicon">
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT license"></a>
-  <a href="https://www.buymeacoffee.com/ilirhushi"><img src="https://img.shields.io/badge/Buy%20me%20a%20coffee-support-FFDD00?logo=buymeacoffee&logoColor=black" alt="Buy me a coffee"></a>
-</p>
+在 Mac 上把普通麦克风变成一个带降噪和声纹过滤的虚拟麦克风。用微信输入法时，可以手动按住快捷键听写，也可以打开「免按键听写」：点进输入框，直接说话，停顿后自动结束。**不需要唤醒词。**
 
-<!-- Screenshot: save a capture of the menu bar panel as docs/screenshot.png, then uncomment:
-<p align="center"><img src="docs/screenshot.png" width="360" alt="Mac Voice Isolator menu bar panel"></p>
--->
+这是 [Ilir Hushi 的 Mac Voice Isolator](https://github.com/ilirhushi/mac-voice-isolator) 的非官方分支，增加了中文界面、CAM++ 声纹核验、听写首尾测试和微信输入法控制。与微信、腾讯及原作者无隶属关系。**上游发行包不包含这些改动**，请从本仓库源码构建。
 
-A local, offline Krisp-style voice filter for macOS (Apple Silicon). It adds a
-virtual microphone called **Voice Isolator Microphone**. Pick it in Zoom, Google
-Meet, Teams, Discord, OBS or any other app, and they hear only your voice:
+This unofficial fork adds local speaker verification and optional hands-free WeType dictation to the upstream macOS virtual microphone. The interface is in Chinese. It filters audio locally; the receiving application performs transcription.
 
-- **Remove background noise**: keyboard, fans, traffic, dogs, music (DPDFNet, full 48 kHz band).
-- **Only my voice**: mutes other people talking near you (VoxLock target-speaker isolation,
-  trained on a 12 second sample of your voice).
+## 安装和升级
 
-Everything runs on your Mac. No account, no subscription, no network access at runtime.
-
-## How it works
-
-```
- your real mic ──► Mac Voice Isolator.app ──► Voice Isolator Microphone ──► Zoom / Meet / ...
-                   (menu bar)               (virtual audio driver)
-                   1. DPDFNet: noise out
-                   2. VoxLock: other voices out
-```
-
-| Part | What it is |
-|---|---|
-| `Driver/` | CoreAudio Audio Server Plug-In (C++, [libASPL](https://github.com/gavv/libASPL)). A loopback device: the app plays into its output side, call apps record from its input side. |
-| `App/` | SwiftUI menu bar app. Two AUHAL units move audio through lock-free rings (`CAudioIO`, plain C so the realtime threads never touch Swift's allocator); a processing thread runs the models through the [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) C API with a statically linked ONNX Runtime. |
-| Models | `dpdfnet2_48khz_hr.onnx` (10 MB) for noise, VoxLock int8 (`enroll.onnx` + `chunk_int8.onnx`, 79 MB) for voice isolation. Bundled inside the app. |
-
-Added latency is about the processing chunk (40 ms by default) plus about 25 ms of model
-look-ahead and a small safety buffer, so around 80 to 100 ms in total.
-
-## Install
-
-**Download:** grab the latest zip from [Releases](https://github.com/ilirhushi/mac-voice-isolator/releases/latest),
-unzip it, and run `./install.sh` in Terminal from that folder. It asks for your password once
-to install the virtual microphone driver.
-
-The app is free and open source but not notarized by Apple, so the script clears macOS's
-download quarantine flag for it. If you prefer, build it yourself instead:
-
-## Build from source
-
-Requirements: macOS 13+, Apple Silicon, Xcode 15+ (or its Command Line Tools with Swift 5.9+). Nothing else to install.
+- Apple Silicon Mac，macOS 13 或更新版本；免按键听写需要 **macOS 14.2+**。
+- 使用带 macOS 14.2 或更新 SDK 的 Xcode 或 Command Line Tools，Swift 5.9+。首次构建需要联网下载依赖和模型。
+- 应用与上游共用名称、设备、设置和声音样本。安装会替换原有应用和驱动，并重启系统音频服务，请先结束通话。安装脚本用 `sudo` 写入系统音频驱动目录；运行前请先检查脚本。应用在本机临时签名，未经过 Apple 公证。
 
 ```bash
-scripts/build.sh     # downloads dependencies once, builds driver + app into ./build
-scripts/install.sh   # installs the driver (asks for your password) and the app
+git clone https://github.com/xxddccaa/mac-voice-isolator.git
+cd mac-voice-isolator
+scripts/build.sh
+scripts/install.sh
 ```
 
-Then:
+升级时在仓库目录依次运行 `git pull --ff-only`、`scripts/build.sh` 和 `scripts/install.sh`。重新构建后，macOS 可能要求重新授权。卸载用 `scripts/uninstall.sh`，它同时删除共享的声音样本和设置，并重启系统音频服务。
 
-1. Click the menu bar icon. Allow microphone access when macOS asks.
-2. Click **Train my voice...** and read the text for 12 seconds in a quiet room.
-3. In your call app, choose **Voice Isolator Microphone** as the microphone.
+## 第一次听写
 
-To remove everything: `scripts/uninstall.sh`.
+1. 允许麦克风访问。在菜单栏选择真实麦克风，例如 USB 麦克风。若 macOS 也开启了「语音突显」，先改为「标准」以免重复过滤。
+2. 在「双重过滤」下录入 12 秒自己的声音。尽量使用日常说话的距离和音量。已有样本可直接试音，换麦克风后建议重录。
+3. 在**微信输入法**的语音设置里把音源设为 **Voice Isolator Microphone**，而不是物理麦克风。先用手动听写确认连接。双重过滤有延迟，手动模式可先试说完等约 1 秒再松键。
+4. 可选：将微信的「按住说话」设为单次按住左 Command（部分外接键盘为左 Win）。打开「免按键听写」，根据系统提示授予本应用「辅助功能」权限，再打开开关。切到微信输入法并点进普通可编辑输入框。
+5. 检测到通过核验的语音后，应用模拟按住左 Command，等微信开始收音再送出缓存的句首。停顿时间可选 0.8、1.2（默认）、2 秒。计时包含对输出尾音的等待，**从实际停嘴到文字提交可能更久**。每次自动按键最长 55 秒。
 
-## Settings
+免按键默认关闭，锁屏、休眠或重启后需手动重新开启。关闭后仍能用原来的按键听写。没有合适的微信输入框时，免按键模式停止采集；切换输入框会中断当前会话。某些编辑器不提供可用的辅助功能信息，请改用手动听写。
 
-- **Microphone**: which real mic to clean up (default follows the system input, and never the virtual mic itself).
-- **Latency**: 20 ms (snappiest, more CPU), 40 ms (default), 80 ms (lightest).
-- **Output gain**: boost or cut the cleaned signal.
-- **Launch at login**.
+## 过滤方式和功耗
 
-The power switch at the top turns processing off; the virtual mic then passes your real mic through unchanged, so call apps keep working.
+| 模式 | 处理过程 | 注意事项 |
+| --- | --- | --- |
+| 不筛人声 | 可选 DPDFNet 降噪 | 不区分说话人，不需要样本。 |
+| 仅提取 | 可选降噪 → VoxLock 提取目标声音 | 需要样本。模型过载暂停时可能传出其他声音。 |
+| 双重过滤 | 可选降噪 → VoxLock → CAM++ 声纹核验 | 需要样本。未通过核验、声纹模型不可用或过载时静音；声纹判断本身保留约 480 毫秒音频。 |
 
-## Limits
+关闭应用的总开关会让虚拟麦克风**静音**，不会直通原声。声纹相似度不是概率；标准门槛 0.35，漏掉自己的话可试 0.25，容易混入旁人可试 0.45。降噪分块默认 40 毫秒，不等于整条链路的延迟。
 
-- While you talk, noise removal can't push your voice more than 20 dB down, so a knock or keystroke
-  mid-word doesn't cut it out; noise under your voice is turned down by at least that much. In
-  pauses and with nobody talking, noise is removed completely.
-- macOS Mic Mode "Voice Isolation" stacks Apple's filter in front of this one and can cut your voice
-  during noise. The menu warns when it is on; set Mic Mode to Standard (Control Center, while the
-  mic is in use).
-- "Only my voice" loads its model when the app starts and keeps it in memory, so calls start in
-  voice mode right away. If your Mac falls behind, it pauses and retries by itself after 30 s.
-- Your voice sample depends on the mic it was recorded with. After switching mic (for example to
-  AirPods) or Mic Mode, retrain if "Only my voice" starts cutting your words.
-- "Only my voice" works at 16 kHz (the VoxLock model's rate), which is the same as most call apps send. Noise removal alone keeps the full 48 kHz band.
-- If you and someone else talk at exactly the same time, some of their voice can leak through.
-- The driver and app are ad-hoc signed for your own Mac. To share the app with others you would need an Apple Developer ID and notarization.
+免按键模式在合适的输入框中会持续使用麦克风。长时间安静时暂停人声提取和声纹核验，继续检测输入；噪声或其他人说话可能让模型保持工作。使用电池或不需要时可关掉免按键。普通模式按虚拟麦克风的使用情况启停，录入和本机试音除外。
 
-## Releasing (maintainers)
+## 隐私及限制
 
-Push a version tag and GitHub Actions builds and publishes the release zip:
+- 录入的 12 秒**音频本身**以未加密的 48 kHz 浮点样本保存在 `~/Library/Application Support/VoiceIsolator/voice-sample-48k.f32`。可从录入窗口删除。日常听写缓冲只保存在内存。不要将个人录音、输入法配置或包含隐私的日志附在 issue 中。
+- 降噪、提取和声纹核验在本机运行。文字识别由微信输入法等接收方负责，其网络和数据处理方式不受本应用控制。
+- 免按键会只读检查微信输入法的音源和快捷键设置，使用辅助功能判断焦点并模拟按键。按微信输入法 3.0.4 的设置格式实现，不是官方接口。无法确认配置时不启用；其他版本、快捷键或输入框可能不兼容。
+- 声纹过滤不能判断你在对谁说话，也不是身份认证。多人重叠、回声、很短的词和轻声都可能造成误判。与人交谈前请关掉免按键，避免说话时同时操作组合键。
+- 虚拟麦克风是共享音频设备。应用会检查是否有其他读取者，但无法提供驱动级独占保证。开会、直播或切换到其他录音程序前请关闭免按键。
+
+## 代码和测试
+
+`Driver/` 是基于 libASPL 的 CoreAudio 虚拟设备。`App/` 是 SwiftUI 菜单栏应用，使用 C 实时音频回调和 sherpa-onnx。`scripts/fetch-deps.sh` 下载构建依赖和模型；仓库不包含声音样本、模型权重或构建产物。
 
 ```bash
-git tag v1.0.0 && git push origin v1.0.0
+bash scripts/test.sh                    # 环形缓冲、声纹门、听写状态及模拟微信配置，无需麦克风
+scripts/fetch-deps.sh
+(cd App && swift test)                  # 需完整 Xcode，包含实时模型测试
 ```
 
-## Contributing
+## 许可
 
-Bug reports and pull requests are welcome. Please use the issue templates, and include
-your macOS version, Mac model and microphone for audio problems.
-
-## Support
-
-Mac Voice Isolator is free and open source. If it saves you a Krisp subscription and you'd like
-to say thanks, you can [buy me a coffee](https://www.buymeacoffee.com/ilirhushi).
-
-## License
-
-MIT, see [LICENSE](LICENSE). Third-party libraries and models (libASPL, sherpa-onnx,
-ONNX Runtime, DPDFNet, VoxLock) are MIT or Apache-2.0; see
-[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+保留原项目的 [MIT 许可证及作者声明](LICENSE)。第三方库、模型和归属信息见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。

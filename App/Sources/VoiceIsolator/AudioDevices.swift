@@ -15,22 +15,33 @@ struct AudioDevice: Identifiable, Hashable {
 }
 
 enum AudioDevices {
-    static func all() -> [AudioDevice] {
+    fileprivate static func objectIDs(_ object: AudioObjectID, _ selector: AudioObjectPropertySelector,
+                                      scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal) -> [AudioObjectID] {
         var address = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyDevices,
-            mScope: kAudioObjectPropertyScopeGlobal,
+            mSelector: selector,
+            mScope: scope,
             mElement: kAudioObjectPropertyElementMain)
         var size: UInt32 = 0
-        guard AudioObjectGetPropertyDataSize(
-            AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size) == noErr
+        guard AudioObjectGetPropertyDataSize(object, &address, 0, nil, &size) == noErr, size > 0
         else { return [] }
 
-        var ids = [AudioDeviceID](repeating: 0, count: Int(size) / MemoryLayout<AudioDeviceID>.size)
-        guard AudioObjectGetPropertyData(
-            AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size, &ids) == noErr
+        var ids = [AudioObjectID](repeating: 0, count: Int(size) / MemoryLayout<AudioObjectID>.size)
+        guard AudioObjectGetPropertyData(object, &address, 0, nil, &size, &ids) == noErr
         else { return [] }
+        return ids
+    }
 
-        return ids.compactMap { id in
+    fileprivate static func scalar(_ object: AudioObjectID, _ selector: AudioObjectPropertySelector) -> UInt32? {
+        var address = AudioObjectPropertyAddress(mSelector: selector, mScope: kAudioObjectPropertyScopeGlobal,
+                                                 mElement: kAudioObjectPropertyElementMain)
+        var value: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        guard AudioObjectGetPropertyData(object, &address, 0, nil, &size, &value) == noErr else { return nil }
+        return value
+    }
+
+    static func all() -> [AudioDevice] {
+        objectIDs(AudioObjectID(kAudioObjectSystemObject), kAudioHardwarePropertyDevices).compactMap { id in
             guard let uid = stringProperty(id, kAudioDevicePropertyDeviceUID) else { return nil }
             let name = stringProperty(id, kAudioObjectPropertyName) ?? uid
             return AudioDevice(
@@ -41,31 +52,23 @@ enum AudioDevices {
     }
 
     /// Real microphones the app can listen to (never its own virtual device).
-    static func inputs() -> [AudioDevice] {
-        all().filter { $0.inputChannels > 0 && !$0.isVirtualMic }
+    static func inputs(in devices: [AudioDevice] = all()) -> [AudioDevice] {
+        devices.filter { $0.inputChannels > 0 && !$0.isVirtualMic }
     }
 
-    static func virtualMic() -> AudioDevice? {
-        all().first { $0.isVirtualMic }
+    static func virtualMic(in devices: [AudioDevice] = all()) -> AudioDevice? {
+        devices.first { $0.isVirtualMic }
     }
 
     static func defaultInputID() -> AudioDeviceID? {
-        var address = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyDefaultInputDevice,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain)
-        var id = AudioDeviceID(0)
-        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
-        let err = AudioObjectGetPropertyData(
-            AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size, &id)
-        return err == noErr && id != 0 ? id : nil
+        let id = scalar(AudioObjectID(kAudioObjectSystemObject), kAudioHardwarePropertyDefaultInputDevice)
+        return id == 0 ? nil : id
     }
 
     /// The mic to capture from. `uid` empty means "follow the system default".
     /// When the system default is our own virtual mic, falls back to another
     /// input so the app never records its own output.
-    static func resolveInput(uid: String) -> AudioDevice? {
-        let inputs = inputs()
+    static func resolveInput(uid: String, from inputs: [AudioDevice]) -> AudioDevice? {
         if !uid.isEmpty, let match = inputs.first(where: { $0.uid == uid }) {
             return match
         }
@@ -77,7 +80,7 @@ enum AudioDevices {
             ?? inputs.first
     }
 
-    private static func stringProperty(_ id: AudioObjectID, _ selector: AudioObjectPropertySelector) -> String? {
+    fileprivate static func stringProperty(_ id: AudioObjectID, _ selector: AudioObjectPropertySelector) -> String? {
         var address = AudioObjectPropertyAddress(
             mSelector: selector,
             mScope: kAudioObjectPropertyScopeGlobal,
@@ -177,18 +180,73 @@ extension AudioDevices {
 final class VirtualMicUsageWatcher {
     private let device: AudioDeviceID
     private var address = activeUsersAddress
+    private var runningAddress = AudioObjectPropertyAddress(
+        mSelector: kAudioDevicePropertyDeviceIsRunningSomewhere,
+        mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
     private var block: AudioObjectPropertyListenerBlock?
+    private var reader: AudioObjectID?
+    private var driverBusy = false
+    private(set) var hasListener = false
 
     init(device: AudioDeviceID, onChange: @escaping () -> Void) {
         self.device = device
         let block: AudioObjectPropertyListenerBlock = { _, _ in onChange() }
         self.block = block
         AudioObjectAddPropertyListenerBlock(device, &address, DispatchQueue.main, block)
+        AudioObjectAddPropertyListenerBlock(device, &runningAddress, DispatchQueue.main, block)
+        refreshDriver()
+    }
+
+    func refreshDriver() {
+        driverBusy = AudioDevices.virtualMicUsers(device) != 0
+        refreshListener()
+    }
+
+    @discardableResult
+    func refreshListener() -> Bool {
+        let previous = hasListener
+        if #available(macOS 14.2, *), driverBusy {
+            if let reader, isReading(reader) { return false }
+            reader = nil
+            if AudioDevices.scalar(device, kAudioDevicePropertyDeviceIsRunningSomewhere) == 1 {
+                reader = AudioDevices.objectIDs(AudioObjectID(kAudioObjectSystemObject), kAudioHardwarePropertyProcessObjectList)
+                    .first(where: isReading)
+            }
+            hasListener = reader != nil
+        } else {
+            reader = nil
+            hasListener = driverBusy
+        }
+        return previous != hasListener
+    }
+
+    @available(macOS 14.2, *)
+    func readers(for bundleID: String) -> (present: Bool, exclusive: Bool) {
+        let processes = AudioDevices.objectIDs(AudioObjectID(kAudioObjectSystemObject), kAudioHardwarePropertyProcessObjectList)
+        var present = false
+        var other = false
+        for process in processes where isReading(process) {
+            if AudioDevices.stringProperty(process, kAudioProcessPropertyBundleID) == bundleID {
+                present = true
+            } else {
+                other = true
+            }
+        }
+        return (present, present && !other)
+    }
+
+    @available(macOS 14.2, *)
+    private func isReading(_ process: AudioObjectID) -> Bool {
+        guard AudioDevices.scalar(process, kAudioProcessPropertyIsRunningInput) == 1,
+              let pid = AudioDevices.scalar(process, kAudioProcessPropertyPID), pid != UInt32(getpid()) else { return false }
+        return AudioDevices.objectIDs(process, kAudioProcessPropertyDevices, scope: kAudioObjectPropertyScopeInput)
+            .contains(device)
     }
 
     deinit {
         if let block {
             AudioObjectRemovePropertyListenerBlock(device, &address, DispatchQueue.main, block)
+            AudioObjectRemovePropertyListenerBlock(device, &runningAddress, DispatchQueue.main, block)
         }
     }
 }
