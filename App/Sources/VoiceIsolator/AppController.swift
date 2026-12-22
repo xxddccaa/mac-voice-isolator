@@ -7,6 +7,60 @@ import os
 import ServiceManagement
 import SwiftUI
 
+@MainActor
+final class AudioMeters: ObservableObject {
+    @Published private(set) var input: Float = 0
+    @Published private(set) var output: Float = 0
+
+    func update(input rawInput: Float, output rawOutput: Float) {
+        let nextInput = Self.decay(current: input, sample: rawInput)
+        let nextOutput = Self.decay(current: output, sample: rawOutput)
+        if nextInput != input { input = nextInput }
+        if nextOutput != output { output = nextOutput }
+    }
+
+    func reset() {
+        if input != 0 { input = 0 }
+        if output != 0 { output = 0 }
+    }
+
+    private static func decay(current: Float, sample: Float) -> Float {
+        let value = max(sample, current * 0.8)
+        return value < 0.0001 ? 0 : value
+    }
+}
+
+@MainActor
+final class SpeakerMeter: ObservableObject {
+    @Published private(set) var score: Float?
+    @Published private(set) var accepted = false
+
+    func update(score nextScore: Float?, accepted nextAccepted: Bool) {
+        if score != nextScore { score = nextScore }
+        if accepted != nextAccepted { accepted = nextAccepted }
+    }
+
+    func reset() {
+        if score != nil { score = nil }
+        if accepted { accepted = false }
+    }
+}
+
+@MainActor
+final class CpuMeter: ObservableObject {
+    @Published private(set) var load: Double = 0
+
+    func update(load nextLoad: Double) {
+        if abs(load - nextLoad) >= 0.005 || (nextLoad == 0 && load != 0) {
+            load = nextLoad
+        }
+    }
+
+    func reset() {
+        if load != 0 { load = 0 }
+    }
+}
+
 /// App state, settings and the glue between the UI and the audio pipeline.
 @MainActor
 final class AppController: ObservableObject {
@@ -18,11 +72,13 @@ final class AppController: ObservableObject {
     @Published private(set) var mode: VoiceMode { didSet { save(); restart(); preloadVoice() } }
     @Published private(set) var modelSelection = ModelSelection(.standard)
     @Published var threshold: Double { didSet { save(); restart() } }
+    @Published var gateMode: VoiceGateMode { didSet { gateMode.save(to: defaults); pushOptions() } }
     @Published var chunkMs: Int { didSet { save(); pushOptions() } }
     @Published var outputGainDB: Double { didSet { save(); pushOptions() } }
     @Published var selectedInputUID: String { didSet { save(); restart() } }
     @Published var handsFreeSilence: Double { didSet { defaults.set(handsFreeSilence, forKey: "handsFreeSilence") } }
-    @Published private(set) var handsFreeEnabled = false
+    @Published private var handsFreeSession = HandsFreeSession()
+    var handsFreeEnabled: Bool { handsFreeSession.enabled }
     @Published private(set) var handsFreeMessage: String?
 
     // Live state.
@@ -32,13 +88,14 @@ final class AppController: ObservableObject {
     @Published private(set) var micAllowed = true
     @Published private(set) var modelsFound = true
     @Published private(set) var errorText: String?
-    @Published private(set) var inputLevel: Float = 0
-    @Published private(set) var outputLevel: Float = 0
-    @Published private(set) var cpuLoad: Double = 0
+    let meters = AudioMeters()
+    let cpuMeter = CpuMeter()
     @Published private(set) var hasVoiceSample = false
-    @Published private(set) var speakerScore: Float?
-    @Published private(set) var speakerAccepted = false
+    let speaker = SpeakerMeter()
     @Published private(set) var isTesting = false
+    @Published private(set) var isAuditionRecording = false
+    @Published private(set) var auditionProgress: Double = 0
+    @Published private(set) var auditionError: String?
     @Published private(set) var dictationResults: [Int: DictationTiming.Result] = [:]
     var dictationRow: Int?
     private var dictationTrial: (row: Int, timing: DictationTiming)?
@@ -66,6 +123,10 @@ final class AppController: ObservableObject {
     private let pipeline = AudioPipeline()
     private let shortcut = WeTypeShortcut()
     private var handsFree = HandsFreeDictation()
+    private var handsFreeRetryAt: TimeInterval?
+    private var handsFreeWaitingForListener = false
+    private var handsFreeOverloaded = false
+    private var handsFreeNoReaderTimeouts = 0
     private var handsFreeObservers = Set<AnyCancellable>()
     private var handoff = WeTypeHandoff.clear
     private var listener = HandsFreeDictation.Listener.none
@@ -73,8 +134,11 @@ final class AppController: ObservableObject {
     private let liteModels = ModelFiles.inBundle(profile: .lite)
     private var models: ModelFiles? { ModelFiles.select(modelSelection, standard: standardModels, lite: liteModels) }
     var liteAvailable: Bool { liteModels != nil }
+    var auditionVoiceSample: [Float]? { voiceSample }
+    var auditionModels: (standard: ModelFiles?, lite: ModelFiles?) { (standardModels, liteModels) }
     var canSwitchModels: Bool {
-        !isRecording && !handsFreeEnabled && (isTesting || (!pipeline.isRunning && usageWatcher?.hasListener != true))
+        !isRecording && !isAuditionRecording && !handsFreeEnabled &&
+            (isTesting || (!pipeline.isRunning && usageWatcher?.hasListener != true))
     }
     private var chainStages: [String] {
         var stages: [String] = []
@@ -109,6 +173,7 @@ final class AppController: ObservableObject {
     private var usageWatcher: VirtualMicUsageWatcher?
     private var usageWatcherDevice: AudioDeviceID = 0
     private var recordingID: UUID?
+    private var auditionCaptureID: UUID?
     private let defaults = UserDefaults.standard
 
     var menuBarIcon: String {
@@ -134,6 +199,7 @@ final class AppController: ObservableObject {
         noiseReduction = NoiseReductionMode(defaults: defaults)
         mode = VoiceMode(defaults: defaults)
         threshold = defaults.double(forKey: "verificationThreshold")
+        gateMode = VoiceGateMode(defaults: defaults)
         chunkMs = defaults.integer(forKey: "chunkMs")
         outputGainDB = defaults.double(forKey: "outputGainDB")
         selectedInputUID = defaults.string(forKey: "selectedInputUID") ?? ""
@@ -153,14 +219,11 @@ final class AppController: ObservableObject {
             Task { @MainActor in self?.refreshNoiseRoute() }
         }
         let workspace = NSWorkspace.shared.notificationCenter
-        Publishers.MergeMany([
-            workspace.publisher(for: NSWorkspace.willSleepNotification),
-            workspace.publisher(for: NSWorkspace.screensDidSleepNotification),
-            workspace.publisher(for: NSWorkspace.sessionDidResignActiveNotification),
-            DistributedNotificationCenter.default().publisher(for: Notification.Name("com.apple.screenIsLocked"))
-        ]).receive(on: DispatchQueue.main).sink { [weak self] _ in
-            self?.setHandsFree(false)
-        }.store(in: &handsFreeObservers)
+        observeInterruption(.systemSleep, workspace, NSWorkspace.willSleepNotification, NSWorkspace.didWakeNotification)
+        observeInterruption(.displaySleep, workspace, NSWorkspace.screensDidSleepNotification, NSWorkspace.screensDidWakeNotification)
+        observeInterruption(.inactiveSession, workspace, NSWorkspace.sessionDidResignActiveNotification, NSWorkspace.sessionDidBecomeActiveNotification)
+        observeInterruption(.lock, DistributedNotificationCenter.default(), Notification.Name("com.apple.screenIsLocked"),
+                            Notification.Name("com.apple.screenIsUnlocked"))
         NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification).sink { [weak self] _ in
             self?.shortcut.release()
         }.store(in: &handsFreeObservers)
@@ -175,6 +238,17 @@ final class AppController: ObservableObject {
             if CommandLine.arguments.contains("--enroll") { EnrollmentWindow.show(controller: self) }
             if CommandLine.arguments.contains("--dictation-test") { DictationWindow.show(controller: self) }
         }
+    }
+
+    private func observeInterruption(_ reason: HandsFreeSession.Interruption, _ center: NotificationCenter,
+                                     _ begin: Notification.Name, _ end: Notification.Name) {
+        center.publisher(for: begin).map { _ in true }
+            .merge(with: center.publisher(for: end).map { _ in false })
+            .receive(on: DispatchQueue.main).sink { [weak self] active in
+                guard let self, self.handsFreeSession.setInterrupted(reason, active: active) else { return }
+                Self.audioLog.notice("HANDS_FREE \(active ? "suspend" : "resume", privacy: .public) \(reason.rawValue, privacy: .public)")
+                self.restart()
+            }.store(in: &handsFreeObservers)
     }
 
     // MARK: - Mic permission
@@ -200,14 +274,26 @@ final class AppController: ObservableObject {
     // MARK: - Pipeline
 
     private func options(for route: NoiseRoute) -> ProcessingOptions {
-        ProcessingOptions(
+        if isAuditionRecording {
+            return ProcessingOptions(
+                enabled: false,
+                removeNoise: false,
+                extractVoice: false,
+                chunkMs: chunkMs,
+                outputGainDB: 0,
+                verifySpeaker: false,
+                verificationThreshold: Float(threshold),
+                verificationGateMode: gateMode)
+        }
+        return ProcessingOptions(
             enabled: isEnabled,
             removeNoise: route.softwareOn,
             extractVoice: mode.extracts && !isRecording,
             chunkMs: chunkMs,
             outputGainDB: Float(outputGainDB),
             verifySpeaker: mode.verifies && !isRecording,
-            verificationThreshold: Float(threshold))
+            verificationThreshold: Float(threshold),
+            verificationGateMode: gateMode)
     }
 
     private func pushOptions() {
@@ -269,87 +355,132 @@ final class AppController: ObservableObject {
         }
     }
 
-    private func restart(startHandsFree: Bool = false) {
+    private func restart() {
         shortcut.release()
+        pipeline.stop()
         noiseRoute = nil
-        if handsFreeEnabled { pipeline.stop() }
-        if !startHandsFree { shortcut.forgetEditor() }
+        handsFreeRetryAt = nil
+        handsFreeWaitingForListener = false
+        handsFreeOverloaded = false
+        handsFreeNoReaderTimeouts = 0
+        if !isEnabled || !mode.verifies || !hasVoiceSample {
+            clearHandsFree("disabled_or_unverified")
+        } else if isRecording || isTesting || isAuditionRecording {
+            clearHandsFree("local_audio", message: "录入、试音或分层试听已关闭免按键听写，结束后请手动开启。")
+        }
+        if !handsFreeSession.canListen { shortcut.forgetEditor() }
         handsFree = HandsFreeDictation()
-        handsFreeEnabled = false
-        handsFreeMessage = nil
+        if handsFreeEnabled { handsFreeMessage = nil }
         dictationTrial = nil
         if recordingID != nil {
             recordingID = nil
             isRecording = false
             enrollMessage = "录入已中断，请确认设备后重录。"
         }
+        if auditionCaptureID != nil {
+            auditionCaptureID = nil
+            isAuditionRecording = false
+            auditionProgress = 0
+            auditionError = "试听录音已中断，请确认设备后重录。"
+        }
         if !isEnabled { isTesting = false }
-        speakerScore = nil
-        speakerAccepted = false
+        speaker.reset()
         voicePaused = false
         dictationOverloaded = false
-        inputLevel = 0
-        outputLevel = 0
+        meters.reset()
+        cpuMeter.reset()
+        isIdle = true
         activeInputName = ""
+        if handsFreeEnabled && handsFreeSession.isSuspended {
+            handsFreeMessage = "免按键已暂停，解锁并返回当前用户后自动恢复。"
+            return
+        }
         let devices = AudioDevices.all()
         inputs = AudioDevices.inputs(in: devices)
         guard let virtualMic = AudioDevices.virtualMic(in: devices) else {
-            pipeline.stop()
+            usageWatcher = nil
+            usageWatcherDevice = 0
             driverInstalled = false
             errorText = PipelineError.noVirtualMic.localizedDescription
+            if handsFreeEnabled {
+                handsFreeMessage = "免按键已暂停，等待虚拟麦克风恢复。"
+                Self.audioLog.notice("HANDS_FREE pause no_virtual_mic")
+            }
             return
         }
         driverInstalled = true
         watchUsage(of: virtualMic.id)
 
+        if handsFreeEnabled { micAllowed = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized }
         guard micAllowed else {
-            pipeline.stop()
+            clearHandsFree("microphone_permission", message: "麦克风权限已关闭，免按键听写已停止。")
             errorText = "Microphone access is off for Mac Voice Isolator."
             return
         }
         guard let input = AudioDevices.resolveInput(uid: selectedInputUID, from: inputs),
               selectedInputUID.isEmpty || input.uid == selectedInputUID else {
-            pipeline.stop()
             errorText = "所选麦克风未连接，已静音。请重新选择输入设备。"
+            if handsFreeEnabled {
+                handsFreeMessage = "免按键已暂停，麦克风重新连接后自动恢复。"
+                Self.audioLog.notice("HANDS_FREE pause input_disconnected")
+            }
             return
         }
 
         activeInputName = input.name
 
         guard modelsFound || (!mode.verifies && !isRecording) else {
-            pipeline.stop()
+            clearHandsFree("missing_models", message: "缺少声纹模型，免按键听写已关闭。")
             errorText = "缺少声纹或降噪模型，请重新构建安装。"
             return
         }
-        guard startHandsFree ? shortcut.hasEditor : micNeeded() else {
-            pipeline.stop()
-            isIdle = true
-            handsFreeEnabled = startHandsFree
-            if startHandsFree { handsFreeMessage = "等待微信输入法的普通输入框，麦克风未开启。" }
-            errorText = models == nil ? "AI models are missing from the app bundle." : nil
+        errorText = models == nil ? "AI models are missing from the app bundle." : nil
+        guard micNeeded() else {
+            if handsFreeEnabled { handsFreeMessage = "等待微信输入法的普通输入框，麦克风未开启。" }
             return
         }
-        isIdle = false
+        if handsFreeEnabled {
+            guard usageWatcher?.hasListener == false, handoff != .connected else {
+                handsFreeWaitingForListener = true
+                shortcut.forgetEditor()
+                handsFreeMessage = "等待当前收音结束后恢复免按键听写。"
+                Self.audioLog.notice("HANDS_FREE pause listener_busy")
+                return
+            }
+            guard WeTypeShortcut.permitted else {
+                clearHandsFree("accessibility", message: "辅助功能权限已关闭，免按键听写已停止。")
+                return
+            }
+            if let problem = WeTypeSettings.problem() {
+                if problem == .unavailable {
+                    retryHandsFree("wetype_settings_unavailable", "暂时无法读取微信输入法设置，已暂停，稍后自动重试。")
+                } else {
+                    clearHandsFree("wetype_settings", message: problem.rawValue)
+                }
+                return
+            }
+        }
 
         do {
+            let localOnly = isRecording || isTesting || isAuditionRecording
+            let sample = !isAuditionRecording && mode.needsSample && !isRecording ? voiceSample : nil
             try pipeline.start(input: input, output: virtualMic, models: models,
-                               options: initialOptions, voiceSample: mode.needsSample && !isRecording ? voiceSample : nil,
-                               localOnly: isRecording || isTesting,
-                               handsFree: startHandsFree)
-            handsFreeEnabled = startHandsFree
-            if startHandsFree { handsFreeMessage = "正在准备声纹核验…" }
-            activeInputName = input.name
-            errorText = models == nil ? "AI models are missing from the app bundle." : nil
+                               options: initialOptions, voiceSample: sample,
+                               localOnly: localOnly,
+                               handsFree: handsFreeEnabled)
+            isIdle = false
+            if handsFreeEnabled { handsFreeMessage = "正在准备声纹核验…" }
         } catch {
             noiseRoute = nil
             errorText = error.localizedDescription
+            if handsFreeEnabled { retryHandsFree("pipeline_start", "麦克风暂时无法启动，免按键已暂停，稍后自动重试。") }
         }
     }
 
     private func micNeeded() -> Bool {
         if !isEnabled { return false }
-        if isRecording || isTesting { return true }
-        if handsFreeEnabled { return shortcut.hasEditor }
+        if isRecording || isTesting || isAuditionRecording { return true }
+        if handsFreeEnabled { return handsFreeSession.canListen && shortcut.hasEditor }
         if handoff == .connected { return false }
         if mode.needsSample && !hasVoiceSample { return false }
         return usageWatcher?.hasListener == true
@@ -384,26 +515,27 @@ final class AppController: ObservableObject {
             pipeline.stop()
             noiseRoute = nil
             isIdle = true
-            inputLevel = 0
-            outputLevel = 0
-            cpuLoad = 0
+            meters.reset()
+            cpuMeter.reset()
             voicePaused = false
-            speakerScore = nil
-            speakerAccepted = false
+            speaker.reset()
         }
     }
 
     func setHandsFree(_ enabled: Bool) {
         guard enabled else {
-            if handsFreeEnabled { restart() }
+            if handsFreeEnabled {
+                clearHandsFree("manual")
+                restart()
+            }
             return
         }
         guard #available(macOS 14.2, *) else {
             handsFreeMessage = "免按键听写需要 macOS 14.2 或更新版本。"
             return
         }
-        guard !handsFreeEnabled, isEnabled, mode.verifies, hasVoiceSample, micAllowed,
-              driverInstalled, modelsFound, !isRecording, !isTesting else { return }
+        guard !handsFreeEnabled, !handsFreeSession.isSuspended, isEnabled, mode.verifies, hasVoiceSample, micAllowed,
+              driverInstalled, modelsFound, !isRecording, !isTesting, !isAuditionRecording else { return }
         guard usageWatcher?.hasListener == false, handoff != .connected else {
             handsFreeMessage = "请先结束当前收音，再打开免按键听写。"
             return
@@ -417,12 +549,40 @@ final class AppController: ObservableObject {
             WeTypeShortcut.requestPermission()
             return
         }
-        restart(startHandsFree: true)
+        handsFreeSession.enabled = true
+        Self.audioLog.notice("HANDS_FREE enabled")
+        restart()
     }
 
-    private func disableHandsFree(_ reason: String) {
-        setHandsFree(false)
-        handsFreeMessage = reason
+    private func clearHandsFree(_ reason: String, message: String? = nil) {
+        guard handsFreeEnabled else { return }
+        handsFreeSession.enabled = false
+        shortcut.forgetEditor()
+        handsFreeMessage = message
+        Self.audioLog.notice("HANDS_FREE off \(reason, privacy: .public)")
+    }
+
+    private func disableHandsFree(_ reason: String, _ message: String) {
+        clearHandsFree(reason, message: message)
+        restart()
+    }
+
+    private func retryHandsFree(_ reason: String, _ message: String) {
+        handsFreeMessage = message
+        handsFreeRetryAt = ProcessInfo.processInfo.systemUptime + 3
+        Self.audioLog.notice("HANDS_FREE pause \(reason, privacy: .public)")
+    }
+
+    private func pauseHandsFreeForRetry(_ reason: String, _ message: String) {
+        shortcut.release()
+        restart()
+        guard handsFreeEnabled, !handsFreeSession.isSuspended, handsFreeRetryAt == nil,
+              !handsFreeWaitingForListener, driverInstalled, errorText == nil, pipeline.isRunning else { return }
+        pipeline.stop()
+        noiseRoute = nil
+        isIdle = true
+        activeInputName = ""
+        retryHandsFree(reason, message)
     }
 
     @available(macOS 14.2, *)
@@ -438,11 +598,33 @@ final class AppController: ObservableObject {
     }
 
     private func tickHandsFree(stats: Processor.Stats, output: Float) {
-        guard !stats.voiceFallback, stats.modelError == nil else {
-            disableHandsFree("声纹核验不可用，免按键听写已关闭。")
+        guard stats.modelError == nil else {
+            disableHandsFree("model_error", "声纹核验不可用，免按键听写已关闭。")
             return
         }
         let now = ProcessInfo.processInfo.systemUptime
+        if stats.voiceFallback {
+            shortcut.release()
+            do {
+                try pipeline.closeDictationOutput()
+            } catch {
+                pauseHandsFreeForRetry("pipeline_io_error", "虚拟麦克风暂时启动或停止失败，免按键已暂停，稍后自动重试。")
+                return
+            }
+            if !handsFreeOverloaded {
+                handsFreeOverloaded = true
+                handsFreeNoReaderTimeouts = 0
+                handsFree.recover(now: now)
+                Self.audioLog.notice("HANDS_FREE suspend overload")
+            }
+            handsFreeMessage = "处理跟不上，免按键已暂停，等待恢复。"
+            return
+        }
+        if handsFreeOverloaded {
+            handsFreeOverloaded = false
+            handsFreeMessage = nil
+            Self.audioLog.notice("HANDS_FREE resume overload")
+        }
         let speech = stats.voiceActive && stats.hasQueuedSpeech
         if handsFree.shouldTrimPreRoll(speech: speech) {
             pipeline.keepPreRoll()
@@ -453,14 +635,19 @@ final class AppController: ObservableObject {
         do {
             switch action {
             case .none:
-                if handsFree.isWaiting && !speech {
+                if handsFree.isWaiting && !handsFree.isRecovering && !speech {
                     let message = !stats.voiceActive ? "正在准备声纹核验…" :
                         (listener == .other ? "其他应用正在收音，自动听写暂停。" : nil)
                     if handsFreeMessage != message { handsFreeMessage = message }
                 }
             case .press:
                 if let problem = WeTypeSettings.problem() {
-                    disableHandsFree(problem.rawValue)
+                    if problem == .unavailable {
+                        Self.audioLog.notice("HANDS_FREE pause wetype_settings_unavailable")
+                        restart()
+                    } else {
+                        disableHandsFree("wetype_settings", problem.rawValue)
+                    }
                     return
                 }
                 guard shortcut.press() else {
@@ -472,6 +659,7 @@ final class AppController: ObservableObject {
                 handoff = .pending
                 handsFreeMessage = "已确认声纹，等待微信收音…"
             case .open:
+                handsFreeNoReaderTimeouts = 0
                 if !handsFree.isAutomatic { try pipeline.closeDictationOutput() }
                 try pipeline.startOutput()
                 handsFreeMessage = handsFree.isAutomatic ? "微信正在听写，停顿后自动结束。" : "正在手动听写，松键结束。"
@@ -480,12 +668,24 @@ final class AppController: ObservableObject {
                 try pipeline.closeDictationOutput()
                 handsFreeMessage = nil
             case .timeout:
-                disableHandsFree(listener == .weType
-                    ? "松键后微信仍在收音，已静音并关闭免按键听写。请先结束微信听写。"
-                    : "微信没有开始收音，已松键并关闭免按键听写。请检查快捷键、音源和辅助功能权限。")
+                shortcut.release()
+                try pipeline.closeDictationOutput()
+                if listener == .weType {
+                    handsFreeNoReaderTimeouts = 0
+                    handsFreeMessage = "松键后微信仍在收音，已静音，等待微信结束后恢复。"
+                    Self.audioLog.notice("HANDS_FREE recover late_release")
+                } else {
+                    handsFreeNoReaderTimeouts += 1
+                    if handsFreeNoReaderTimeouts >= 3 {
+                        disableHandsFree("repeated_no_reader", "微信连续 3 次未开始收音，已关闭免按键听写。请检查快捷键、音源和辅助功能权限。")
+                        return
+                    }
+                    handsFreeMessage = "微信没有开始收音，已松键，稍后可继续说话。"
+                    Self.audioLog.notice("HANDS_FREE recover no_reader")
+                }
             }
         } catch {
-            disableHandsFree("虚拟麦克风启动或停止失败，免按键听写已关闭。")
+            pauseHandsFreeForRetry("pipeline_io_error", "虚拟麦克风暂时启动或停止失败，免按键已暂停，稍后自动重试。")
         }
     }
 
@@ -525,10 +725,98 @@ final class AppController: ObservableObject {
     }
 
     func toggleLocalTest() {
-        guard !isRecording, hasVoiceSample else { return }
+        guard !isRecording, !isAuditionRecording, hasVoiceSample else { return }
         isTesting.toggle()
         restart()
         if !pipeline.isRunning { isTesting = false }
+    }
+
+    // MARK: - Stage audition
+
+    func auditionSettingsSnapshot() -> StageAuditionSettings {
+        StageAuditionSettings(
+            noiseReduction: noiseReduction,
+            mode: mode,
+            modelSelection: modelSelection,
+            threshold: threshold,
+            gateMode: gateMode,
+            chunkMs: chunkMs,
+            outputGainDB: outputGainDB)
+    }
+
+    @discardableResult
+    func applyAuditionSettings(_ settings: StageAuditionSettings) -> Bool {
+        guard canSwitchModels else { return false }
+        if ModelFiles.select(settings.modelSelection, standard: standardModels, lite: liteModels) != nil,
+           settings.modelSelection != modelSelection {
+            modelSelection = settings.modelSelection
+            settings.modelSelection.save(to: defaults)
+            modelsFound = models?.hasSpeakerModel == true
+        }
+        if noiseReduction != settings.noiseReduction { noiseReduction = settings.noiseReduction }
+        if chunkMs != settings.chunkMs { chunkMs = settings.chunkMs }
+        if outputGainDB != settings.outputGainDB { outputGainDB = settings.outputGainDB }
+        if gateMode != settings.gateMode { gateMode = settings.gateMode }
+        if threshold != settings.threshold { threshold = settings.threshold }
+        if mode != settings.mode {
+            if !settings.mode.needsSample { VoiceEngineCache.shared.clear() }
+            mode = settings.mode
+        } else {
+            preloadVoice()
+        }
+        return true
+    }
+
+    func startAuditionCapture(completion: @escaping ([Float], AVCaptureDevice.MicrophoneMode, String) -> Void) {
+        guard !isRecording, !isAuditionRecording, isEnabled else { return }
+        isTesting = false
+        isAuditionRecording = true
+        auditionProgress = 0
+        auditionError = nil
+        restart()
+        guard let processor = pipeline.processor, let mic = pipeline.inputDevice else {
+            isAuditionRecording = false
+            auditionError = errorText ?? "麦克风未就绪，请检查权限和设备。"
+            restart()
+            return
+        }
+        let micMode = AVCaptureDevice.activeMicrophoneMode
+        let deviceName = mic.name
+        let token = UUID()
+        auditionCaptureID = token
+        processor.capture(seconds: StageAuditionController.maxSeconds) { [weak self] progress in
+            Task { @MainActor in
+                if self?.auditionCaptureID == token { self?.auditionProgress = progress }
+            }
+        } completion: { [weak self] samples in
+            Task { @MainActor in
+                guard let self, self.auditionCaptureID == token else { return }
+                self.auditionCaptureID = nil
+                self.isAuditionRecording = false
+                self.auditionProgress = 0
+                self.restart()
+                completion(samples, micMode, deviceName)
+            }
+        }
+    }
+
+    func finishAuditionCapture() {
+        guard isAuditionRecording else { return }
+        pipeline.processor?.finishCaptureEarly()
+    }
+
+    func cancelAuditionCapture() {
+        guard isAuditionRecording || auditionCaptureID != nil else { return }
+        pipeline.processor?.cancelCapture()
+        auditionCaptureID = nil
+        isAuditionRecording = false
+        auditionProgress = 0
+        auditionError = nil
+        restart()
+    }
+
+    func auditionWindowClosed() {
+        cancelAuditionCapture()
     }
 
     /// Once a second while audio runs: mic frames per second and the glitch
@@ -567,12 +855,27 @@ final class AppController: ObservableObject {
         let previousHandoff = handoff
         if #available(macOS 14.2, *), handsFreeEnabled || handoff != .clear { updateReaders() }
         if handsFreeEnabled {
+            if handsFreeSession.isSuspended { return }
+            if let retryAt = handsFreeRetryAt {
+                if ProcessInfo.processInfo.systemUptime >= retryAt {
+                    _ = shortcut.refreshEditor()
+                    restart()
+                }
+                return
+            }
+            if handsFreeWaitingForListener {
+                guard usageWatcher?.hasListener == false, handoff != .connected else { return }
+                _ = shortcut.refreshEditor()
+                restart()
+                return
+            }
+            if !pipeline.isRunning && (!driverInstalled || errorText != nil) { return }
             guard WeTypeShortcut.permitted else {
-                disableHandsFree("辅助功能权限已关闭，免按键听写已停止。")
+                disableHandsFree("accessibility", "辅助功能权限已关闭，免按键听写已停止。")
                 return
             }
             if shortcut.refreshEditor() {
-                restart(startHandsFree: true)
+                restart()
                 return
             }
         } else if changed || usageNotification || previousHandoff != handoff {
@@ -582,17 +885,15 @@ final class AppController: ObservableObject {
         guard pipeline.isRunning else { return }
         let levels = pipeline.takeLevels()
         dictationTrial?.timing.observe(at: ProcessInfo.processInfo.systemUptime, input: levels.input, output: levels.output)
-        // Smooth falloff for the meters.
-        inputLevel = max(levels.input, inputLevel * 0.8)
-        outputLevel = max(levels.output, outputLevel * 0.8)
+        // Smooth falloff for the meters without invalidating the whole panel.
+        meters.update(input: levels.input, output: levels.output)
         if let stats = pipeline.processor?.currentStats() {
             if handsFreeEnabled {
                 tickHandsFree(stats: stats, output: levels.output)
                 if !handsFreeEnabled { return }
             }
-            cpuLoad = stats.load
-            if speakerScore != stats.speakerScore { speakerScore = stats.speakerScore }
-            if speakerAccepted != stats.speakerAccepted { speakerAccepted = stats.speakerAccepted }
+            cpuMeter.update(load: stats.load)
+            speaker.update(score: stats.speakerScore, accepted: stats.speakerAccepted)
             if voicePaused != stats.voiceFallback { voicePaused = stats.voiceFallback }
             if mode.verifies && stats.voiceFallback && !isTesting && !dictationOverloaded {
                 dictationOverloaded = true
@@ -608,7 +909,7 @@ final class AppController: ObservableObject {
     // MARK: - Voice enrollment
 
     func startEnrollment() {
-        guard !isRecording, isEnabled else { return }
+        guard !isRecording, !isAuditionRecording, isEnabled else { return }
         isTesting = false
         isRecording = true
         recordProgress = 0

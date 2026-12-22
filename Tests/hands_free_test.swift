@@ -3,6 +3,30 @@ import Foundation
 @main
 struct HandsFreeTests {
     static func main() {
+        var availability = HandsFreeSession()
+        precondition(!availability.enabled && !availability.canListen)
+        availability.enabled = true
+        precondition(availability.setInterrupted(.lock, active: true))
+        precondition(availability.enabled && !availability.canListen)
+        precondition(!availability.setInterrupted(.lock, active: true))
+        precondition(!availability.setInterrupted(.displaySleep, active: true))
+        precondition(!availability.setInterrupted(.systemSleep, active: true))
+        precondition(!availability.setInterrupted(.inactiveSession, active: true))
+        precondition(!availability.setInterrupted(.systemSleep, active: false))
+        precondition(!availability.setInterrupted(.displaySleep, active: false))
+        precondition(!availability.setInterrupted(.inactiveSession, active: false))
+        precondition(!availability.canListen)
+        precondition(availability.setInterrupted(.lock, active: false))
+        precondition(availability.canListen)
+        precondition(availability.setInterrupted(.displaySleep, active: true))
+        availability.enabled = false
+        precondition(!availability.setInterrupted(.displaySleep, active: false))
+        precondition(!availability.canListen && !availability.enabled)
+        precondition(!availability.setInterrupted(.lock, active: true))
+        precondition(availability.isSuspended)
+        precondition(!availability.setInterrupted(.lock, active: false))
+        precondition(!availability.canListen)
+
         let silence = [Float](repeating: 0, count: 1280)
         let voice = [Float](repeating: 0.02, count: 1280)
         var detector = VerifiedSpeech()
@@ -61,6 +85,18 @@ struct HandsFreeTests {
         precondition(tick(10) == .none)
         precondition(tick(11, speech: true) == .press)
         precondition(tick(13) == .timeout)
+        precondition(!session.isAutomatic && !session.isSending)
+        precondition(tick(13.2, speech: true) == .none)
+        precondition(tick(13.7, .weType, manual: true) == .none)
+        guard tick(15, .weType) == .none else {
+            print("A late WeType connection triggered a second timeout for the same utterance")
+            exit(1)
+        }
+        precondition(tick(15.1) == .none)
+        precondition(tick(15.2, speech: true) == .none)
+        precondition(tick(15.7) == .none)
+        precondition(tick(15.8, speech: true) == .press)
+        precondition(tick(16, .weType) == .open)
         session = HandsFreeDictation()
         precondition(tick(14, .weType, manual: true) == .open)
         precondition(tick(25, .weType, speech: true) == .none)
@@ -101,6 +137,12 @@ struct HandsFreeTests {
             print("WeType kept reading indefinitely after the shortcut was released")
             exit(1)
         }
+        precondition(!session.isAutomatic && !session.isSending)
+        precondition(tick(104.1, .weType, speech: true, manual: true) == .none)
+        precondition(tick(110, .weType) == .none)
+        precondition(tick(110.1, speech: true) == .none)
+        precondition(tick(110.5) == .none)
+        precondition(tick(110.6, speech: true) == .press)
         session = HandsFreeDictation()
         precondition(tick(105, speech: true) == .press)
         precondition(tick(105.2, .weType) == .open)
@@ -133,6 +175,6 @@ struct HandsFreeTests {
         handoff = .pending
         handoff.observe(weTypeReading: true, manualKeyDown: true)
         precondition(handoff == .clear)
-        print("Hands-free: onset, short pauses, delayed tail, focus, manual mode, timeout and limits passed")
+        print("Hands-free: sleep, lock, manual off, onset, pauses, tail, focus, timeout recovery and limits passed")
     }
 }

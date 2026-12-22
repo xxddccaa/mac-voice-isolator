@@ -12,7 +12,7 @@ struct VoiceGateTests {
             exit(1)
         }
         let signal = (1...20).flatMap { Array(repeating: Float($0) / 100, count: step) }
-        var gate = VoiceGate()
+        var gate = VoiceGate(mode: .strict)
         var complete: [Float] = []
         var evaluations = 0
         let padded = signal + Array(repeating: Float.zero, count: delay)
@@ -33,7 +33,7 @@ struct VoiceGateTests {
             exit(1)
         }
 
-        gate = VoiceGate()
+        gate = VoiceGate(mode: .strict)
         let spoken = Array(signal.dropLast(317))
         let stop = spoken + Array(repeating: Float.zero, count: releaseBudget)
         var decisions = 0
@@ -51,7 +51,7 @@ struct VoiceGateTests {
         }
         precondition(delivered.dropFirst(delay).prefix(spoken.count).elementsEqual(spoken))
 
-        gate = VoiceGate()
+        gate = VoiceGate(mode: .strict)
         let scores: [Float?] = [nil, 0.1, 0.7, 0.1, .nan, 0.5, 0.6, nil, 0.9, 0.1, .infinity, 0.9, 0.349]
         var result: [Float] = []
         for offset in stride(from: 0, to: padded.count, by: step) {
@@ -72,12 +72,130 @@ struct VoiceGateTests {
                 precondition(output.allSatisfy { $0 == 0 })
             }
         }
-        gate = VoiceGate()
+        gate = VoiceGate(mode: .strict)
         let silent = gate.process(padded, threshold: 0.35) { _ in nil }
         precondition(silent.allSatisfy { $0 == 0 })
         checkPauses()
+        checkSmoothMode()
+        checkFullBandGate()
         checkParallelVerification()
-        print("Voice gate: \(delay / samplesPerMs) ms, first and last syllables, isolated matches and rejection passed")
+        print("Voice gate: \(delay / samplesPerMs) ms, strict + smooth latch, 48 kHz full-band, Hann fade, pauses, isolated matches and rejection passed")
+    }
+
+    static func checkFullBandGate() {
+        let hop16 = VoiceGate.hop
+        let hop48 = FullBandVoiceGate.hop48
+        let totalHops = 12
+        // High-frequency 12 kHz tone at 48 kHz (above 16 kHz Nyquist = 8 kHz):
+        // proves the verification-only path keeps full 48 kHz bandwidth untouched.
+        let audio48 = (0..<(totalHops * hop48)).map { i in
+            sinf(2 * .pi * 12000 * Float(i) / 48000) * 0.5
+        }
+        let analysis16 = [Float](repeating: 0.2, count: totalHops * hop16)
+        // Simulate AVAudioConverter filter priming (~12 samples delayed).
+        let primed16 = [Float](repeating: 0, count: 12) + analysis16
+        let pad48 = audio48 + [Float](repeating: 0, count: FullBandVoiceGate.delay48)
+        let pad16 = primed16 + [Float](repeating: 0, count: VoiceGate.delay)
+
+        var gate = FullBandVoiceGate(mode: .smooth)
+        var out48: [Float] = []
+        let chunk48 = 1920 // 40 ms
+        let chunk16 = 640  // 40 ms
+        var off48 = 0
+        var off16 = 0
+        while off48 < pad48.count {
+            let end48 = min(pad48.count, off48 + chunk48)
+            let end16 = min(pad16.count, off16 + chunk16)
+            let result = gate.process(
+                audio48k: Array(pad48[off48..<end48]),
+                analysis16k: Array(pad16[off16..<end16]),
+                threshold: 0.35
+            ) { _ in 0.55 } // >= threshold + 0.08 -> single-window clear open
+            out48.append(contentsOf: result.audio48k)
+            off48 = end48
+            off16 = end16
+        }
+        let aligned = Array(out48.dropFirst(FullBandVoiceGate.delay48))
+        precondition(aligned[0] == 0) // Hann fade-in start
+        // After the 12 ms (576 sample) Hann ramp, the 12 kHz 48 kHz waveform is bit-exact.
+        let checkRange = 1000..<(4 * hop48)
+        for i in checkRange {
+            precondition(aligned[i] == audio48[i], "48 kHz sample mismatch at \(i)")
+        }
+    }
+
+    static func checkSmoothMode() {
+        let step = VoiceGate.hop
+        let delay = VoiceGate.delay
+        let signal = (0..<16).flatMap { _ in [Float](repeating: 0.2, count: step) }
+        let padded = signal + [Float](repeating: 0, count: delay)
+
+        // Open on two passing windows, stay open across a single borderline dip (0.28),
+        // nil hop, and 1-2 clearly-low hops (0.10), then close on the 3rd consecutive
+        // clearly-low hop with a smooth fade-in / fade-out ramp (no step jumps).
+        // Strong match (>= threshold + 0.08 = 0.43) opens immediately on 1 window.
+        let scores: [Float?] = [
+            0.5,      // clear open (hop 0)
+            0.28,     // borderline dip -> stay open (held)
+            nil,      // unvoiced/breath -> stay open (held)
+            0.10,     // low streak 1 -> stay open (held)
+            0.25,     // borderline resets low streak -> stay open
+            0.10,     // low streak 1 -> stay open
+            0.10,     // low streak 2 -> stay open
+            0.10,     // low streak 3 -> close with fade out
+            0.10,     // stays closed
+        ]
+        var gate = VoiceGate(mode: .smooth)
+        var out: [Float] = []
+        var call = 0
+        for offset in stride(from: 0, to: padded.count, by: step) {
+            out += gate.process(Array(padded[offset..<offset + step]), threshold: 0.35) { _ in
+                defer { call += 1 }
+                return call < scores.count ? scores[call] : 0.10
+            }
+        }
+        let aligned = Array(out.dropFirst(delay))
+        // Fade-in starts at 0 and ramps up smoothly over 192 samples.
+        precondition(aligned[0] == 0)
+        precondition(aligned[96] > 0.08 && aligned[96] < 0.12)
+        precondition(aligned[192] == 0.2)
+        // Hops 1..6 (borderline, nil, low streak 1, reset, low 1, low 2) all stay open unmodified.
+        for hopIdx in 1...6 {
+            let start = hopIdx * step
+            precondition(aligned[start + 500] == 0.2, "smooth gate prematurely muted hop \(hopIdx)")
+        }
+        // Hop 7 closes with a smooth fade-out from 0.2 down to 0.
+        let closeStart = 7 * step
+        precondition(aligned[closeStart] == 0.2)
+        precondition(aligned[closeStart + 96] > 0.08 && aligned[closeStart + 96] < 0.12)
+        precondition(aligned[closeStart + 192] == 0)
+        precondition(aligned[closeStart + 500] == 0)
+
+        // A 500 ms natural comma pause stays open; a 900 ms pause closes and requires recheck.
+        let first = [Float](repeating: 0.2, count: 8 * step)
+        let second = [Float](repeating: -0.1, count: 6 * step)
+        for (gapMs, expectOpenWithoutRecheck) in [(500, true), (900, false)] {
+            let pause = [Float](repeating: 0.0001, count: gapMs * 16)
+            let stream = first + pause + second + [Float](repeating: 0, count: delay)
+            var g = VoiceGate(mode: .smooth)
+            var checks = 0
+            var result: [Float] = []
+            for offset in stride(from: 0, to: stream.count, by: step) {
+                let end = min(stream.count, offset + step)
+                result += g.process(Array(stream[offset..<end]), threshold: 0.35) { window in
+                    if window.contains(0.2) { return 0.7 }
+                    checks += 1
+                    return 0.1
+                }
+            }
+            let delivered = Array(result.dropFirst(delay))
+            let tail = delivered.suffix(second.count)
+            if expectOpenWithoutRecheck {
+                precondition(tail.contains(-0.1), "smooth gate broke on 500 ms comma pause")
+            } else {
+                precondition(tail.allSatisfy { $0 == 0 }, "smooth gate failed to recheck after 900 ms pause")
+            }
+        }
     }
 
     static func checkPauses() {
@@ -87,7 +205,7 @@ struct VoiceGateTests {
         for (gapMs, acceptSecond) in [(100, true), (380, false), (380, true), (1200, false)] {
             let pause = Array(repeating: Float(0.0001), count: gapMs * 16)
             let input = first + pause + second + flush
-            var gate = VoiceGate()
+            var gate = VoiceGate(mode: .strict)
             var output = [Float]()
             var checks = 0
             var checksBeforeRelease: Int?
@@ -125,7 +243,7 @@ struct VoiceGateTests {
         let stage = VoiceVerificationStage(wake: wake)
         let voice = Array(repeating: Float(0.2), count: VoiceGate.delay)
         var evaluations = 0
-        stage.submit(voice, threshold: 0.35) { _ in
+        stage.submit(voice, threshold: 0.35, mode: .strict) { _ in
             evaluations += 1
             if evaluations == 1 {
                 started.signal()
@@ -140,12 +258,12 @@ struct VoiceGateTests {
         let first = stage.take(wait: false)!
         precondition(first.samples.allSatisfy { $0 == 0 } && first.isOpen && first.score == 0.5)
         let next = Array(voice.prefix(VoiceGate.hop))
-        stage.submit(next, threshold: 0.35) { _ in 0.5 }
+        stage.submit(next, threshold: 0.35, mode: .strict) { _ in 0.5 }
         precondition(stage.take(wait: true)?.samples == next)
-        stage.submit(next, threshold: 0.35) { _ in 0.5 }
-        stage.reset()
+        stage.submit(next, threshold: 0.35, mode: .strict) { _ in 0.5 }
+        stage.reset(mode: .strict)
         precondition(stage.take(wait: false) == nil)
-        stage.submit(voice + next, threshold: 0.35) { _ in nil }
+        stage.submit(voice + next, threshold: 0.35, mode: .strict) { _ in nil }
         let rejected = stage.take(wait: true)!
         precondition(!rejected.isOpen && rejected.score == nil && rejected.samples.allSatisfy { $0 == 0 })
         print("Parallel verification: independent extraction, wakeup, ordered delivery, reset and rejection passed")

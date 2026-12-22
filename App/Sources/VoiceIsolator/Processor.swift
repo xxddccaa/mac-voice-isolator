@@ -11,6 +11,7 @@ struct ProcessingOptions: Equatable {
     var outputGainDB: Float = 0
     var verifySpeaker = false
     var verificationThreshold: Float = 0.35
+    var verificationGateMode: VoiceGateMode = .smooth
 
     var voiceMode: VoiceMode { VoiceMode(extract: extractVoice, verify: verifySpeaker) }
 }
@@ -257,6 +258,24 @@ final class Processor {
         lock.unlock()
     }
 
+    func finishCaptureEarly() {
+        lock.lock()
+        let finished: ([Float], ([Float]) -> Void)?
+        if captureTarget > 0, let completion = captureCompletion {
+            finished = (captureBuffer, completion)
+        } else {
+            finished = nil
+        }
+        captureTarget = 0
+        captureBuffer = []
+        captureCompletion = nil
+        captureProgress = nil
+        lock.unlock()
+        if let finished {
+            DispatchQueue.main.async { finished.1(finished.0) }
+        }
+    }
+
     func start() {
         lock.lock()
         guard !running else { lock.unlock(); return }
@@ -482,6 +501,7 @@ final class Processor {
         var pacedChunk = -1
         var wasActive = false
         var activeThreshold: Float?
+        var activeGateMode: VoiceGateMode?
         var recentWork: [Double] = []   // seconds per chunk, newest last
 
         let readCapacity = 16384
@@ -492,17 +512,19 @@ final class Processor {
         var worst = 0.0
 
         func deliverVerified(_ engine: VoiceEngine, wait: Bool) {
-            guard let result = verification.take(wait: wait), !result.samples.isEmpty else { return }
-            let samples = engine.upsampler.process(result.samples)
+            guard let result = verification.take(wait: wait) else { return }
+            let samples = result.samples48k ?? engine.upsampler.process(result.samples)
+            guard !samples.isEmpty else { return }
             lock.lock()
             defer { lock.unlock() }
             guard running, engineVersion == voiceSampleVersion, options.enabled, options.verifySpeaker,
-                  options.verificationThreshold == activeThreshold else { return }
+                  options.verificationThreshold == activeThreshold,
+                  options.verificationGateMode == activeGateMode else { return }
             speakerScore = result.score
             speakerAccepted = result.isOpen
             let written = write(samples, gainDB: options.outputGainDB)
             if handsFree && written > 0 {
-                if activity.detected(result.samples) {
+                if !result.samples.isEmpty && activity.detected(result.samples) {
                     framesAfterSpeech = 0
                 } else {
                     framesAfterSpeech? += written
@@ -580,12 +602,14 @@ final class Processor {
                 activeSince = nil
             }
             let threshold = opts.verifySpeaker ? opts.verificationThreshold : nil
-            let resetVoice = voiceActive != wasActive || activeThreshold != threshold
+            let gateMode = opts.verifySpeaker ? opts.verificationGateMode : nil
+            let resetVoice = voiceActive != wasActive || activeThreshold != threshold || activeGateMode != gateMode
             if resetVoice {
-                verification.reset()
+                verification.reset(mode: opts.verificationGateMode)
                 activity = VerifiedSpeech()
                 standby = VoiceStandby()
                 activeThreshold = threshold
+                activeGateMode = gateMode
                 if voiceActive { engine?.reset() }
                 recentWork.removeAll()
             }
@@ -616,7 +640,7 @@ final class Processor {
             if Double(queued + pending.count) / Double(Self.rate) > Self.voiceBacklogLimitSeconds {
                 pending.removeAll(keepingCapacity: true)
                 if opts.verifySpeaker {
-                    verification.reset()
+                    verification.reset(mode: opts.verificationGateMode)
                     activity = VerifiedSpeech()
                     standby = VoiceStandby()
                     engine?.reset()
@@ -648,7 +672,7 @@ final class Processor {
                         switch standby.step(block) {
                         case .suspend:
                             deliverVerified(engine, wait: true)
-                            verification.reset()
+                            verification.reset(mode: opts.verificationGateMode)
                             activity = VerifiedSpeech()
                             engine.reset()
                             recentWork.removeAll()
@@ -672,7 +696,9 @@ final class Processor {
                     if extraDelay > 0 { Thread.sleep(forTimeInterval: extraDelay) }
                     if opts.verifySpeaker {
                         deliverVerified(engine, wait: true)
-                        verification.submit(speech, threshold: opts.verificationThreshold) { [verifier = engine.verifier] in
+                        let fullBand = opts.extractVoice ? nil : block
+                        verification.submit(speech, audio48k: fullBand, threshold: opts.verificationThreshold,
+                                            mode: opts.verificationGateMode) { [verifier = engine.verifier] in
                             verifier?.score($0)
                         }
                     } else {
@@ -719,10 +745,8 @@ final class Processor {
     @discardableResult
     private func write(_ samples: [Float], gainDB: Float) -> Int {
         guard !samples.isEmpty else { return 0 }
-        // Always clamp to full scale: loud speech plus the noise floor's dry
-        // mix can peak slightly above 1.0, which call apps would clip harshly.
-        let g: Float = gainDB != 0 ? powf(10, gainDB / 20) : 1
-        let out = samples.map { max(-1, min(1, $0 * g)) }
+        // Soft-limit instead of hard clipping so high gain never flat-tops peaks.
+        let out = StageAuditionPipeline.applyGain(samples, gainDB: gainDB)
         return out.withUnsafeBufferPointer { vi_ring_write(io.pointee.out_ring, $0.baseAddress, $0.count) }
     }
 
