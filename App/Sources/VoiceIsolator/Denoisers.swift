@@ -2,10 +2,7 @@ import AVFoundation
 import CSherpaOnnx
 import Foundation
 
-/// Thin Swift wrapper over sherpa-onnx's streaming speech denoiser. The same API
-/// drives both models the app uses:
-///   - DPDFNet (48 kHz): removes background noise.
-///   - VoxLock (16 kHz): keeps one enrolled voice and removes other voices.
+/// Thin Swift wrapper over sherpa-onnx's streaming speech denoiser.
 /// Not thread-safe: create and use each instance on one thread.
 final class StreamingDenoiser {
     private let handle: OpaquePointer
@@ -37,11 +34,14 @@ final class StreamingDenoiser {
 
     /// Note: sherpa-onnx's `dpdfnet.attenuation_limit_db` only works offline;
     /// the streaming denoiser ignores it. Use `DelayedDryMix` instead.
-    static func noiseSuppressor(model: URL) -> StreamingDenoiser? {
+    static func noiseSuppressor(model: URL, profile: ModelProfile = .standard) -> StreamingDenoiser? {
         StreamingDenoiser { config, owned in
-            let p = strdup(model.path)!
-            owned.append(p)
-            config.model.dpdfnet.model = UnsafePointer(p)
+            let path = strdup(model.path)!
+            owned.append(path)
+            switch profile {
+            case .standard: config.model.dpdfnet.model = UnsafePointer(path)
+            case .lite: config.model.gtcrn.model = UnsafePointer(path)
+            }
         }
     }
 
@@ -87,6 +87,47 @@ final class StreamingDenoiser {
     }
 }
 
+final class NoiseStage {
+    private let model: StreamingDenoiser
+    private let downsampler: StreamResampler?
+    private let upsampler: StreamResampler?
+    private var dryMix: DelayedDryMix
+
+    init?(models: ModelFiles) {
+        let profile = models.selection.noise
+        let rate = profile == .lite ? 16000 : Processor.rate
+        guard let model = StreamingDenoiser.noiseSuppressor(model: models.noise, profile: profile),
+              model.modelSampleRate == rate else { return nil }
+        self.model = model
+        if rate != Processor.rate {
+            guard let down = StreamResampler(from: Double(Processor.rate), to: Double(rate)),
+                  let up = StreamResampler(from: Double(rate), to: Double(Processor.rate)) else { return nil }
+            downsampler = down
+            upsampler = up
+        } else {
+            downsampler = nil
+            upsampler = nil
+        }
+        let delay = profile == .lite ? 0 : StreamingDenoiser.noiseModelDelaySamples
+        dryMix = DelayedDryMix(gain: Processor.noiseDryGain, delay: delay, speechGated: true, sampleRate: rate)
+    }
+
+    func process(_ samples: [Float]) -> [Float] {
+        let input = downsampler?.process(samples) ?? samples
+        guard !input.isEmpty else { return [] }
+        dryMix.push(input)
+        let mixed = dryMix.mix(model.process(input, sampleRate: model.modelSampleRate))
+        return upsampler?.process(mixed) ?? mixed
+    }
+
+    func reset() {
+        model.reset()
+        downsampler?.reset()
+        upsampler?.reset()
+        dryMix.reset()
+    }
+}
+
 /// Mixes the unprocessed signal back in under a streaming model's output, at
 /// `gain`, delayed to line up sample-exactly with what the model returns. Push
 /// exactly what is fed to the model and mix exactly what comes out. Aligned,
@@ -105,7 +146,7 @@ struct DelayedDryMix {
     private var head = 0
 
     // Speech gate.
-    static let frame = 480                      // 10 ms
+    private let frame: Int
     static let holdSeconds = 0.5
     // Speech: the model keeps at least -20 dB of the input. Noise alone it cuts
     // by 30-60 dB; voice under loud steady noise, or ducked, sits in between.
@@ -113,14 +154,18 @@ struct DelayedDryMix {
     static let minSpeechEnergy: Float = 1e-6    // per sample, -60 dBFS
     private var gate: Float = 0
     private var holdLeft = 0
-    private let hold = Int(holdSeconds * 48000)
-    private let attackStep: Float = 1 / (0.01 * 48000)   // open in 10 ms
-    private let releaseStep: Float = 1 / (0.2 * 48000)   // close in 200 ms
+    private let hold: Int
+    private let attackStep: Float
+    private let releaseStep: Float
 
-    init(gain: Float, delay: Int, speechGated: Bool = false) {
+    init(gain: Float, delay: Int, speechGated: Bool = false, sampleRate: Int = Processor.rate) {
         self.gain = gain
         self.delay = delay
         self.speechGated = speechGated
+        frame = sampleRate / 100
+        hold = Int(Self.holdSeconds * Double(sampleRate))
+        attackStep = 1 / (0.01 * Float(sampleRate))
+        releaseStep = 1 / (0.2 * Float(sampleRate))
         dry = [Float](repeating: 0, count: delay)
     }
 
@@ -133,7 +178,7 @@ struct DelayedDryMix {
         var out = wet
         var start = 0
         while start < n {
-            let end = min(n, start + Self.frame)
+            let end = min(n, start + frame)
             if speechGated {
                 var ew: Float = 0, ed: Float = 0
                 for i in start..<end {

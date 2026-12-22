@@ -41,7 +41,7 @@ final class AudioPipeline {
     var isRunning: Bool { processor != nil }
 
     func start(input: AudioDevice, output: AudioDevice, models: ModelFiles?,
-               options: ProcessingOptions, voiceSample: [Float]?, localOnly: Bool = false,
+               options: () -> ProcessingOptions, voiceSample: [Float]?, localOnly: Bool = false,
                handsFree: Bool = false) throws {
         stop()
         vi_io_reset(io)
@@ -53,7 +53,7 @@ final class AudioPipeline {
             if !localOnly { try makeOutputUnit(device: output.id) }
 
             let processor = Processor(io: io, inputRate: inRate, models: models, handsFree: handsFree)
-            processor.update(options: options)
+            processor.update(options: options())
             processor.update(voiceSample: voiceSample)
             processor.start()
             self.processor = processor

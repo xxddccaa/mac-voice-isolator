@@ -115,9 +115,9 @@ final class RealtimeTests: XCTestCase {
         // the "off", the retry must still happen.
         h.processor.setExtraVoiceDelayForTesting(0)
         let chunksBefore = stats.voiceChunks
-        h.options.onlyMyVoice = false
+        h.options.extractVoice = false
         h.processor.update(options: h.options)
-        h.options.onlyMyVoice = true
+        h.options.extractVoice = true
         h.processor.update(options: h.options)
         _ = h.run(input: speech, seconds: 2)
         let after = h.processor.currentStats()
@@ -172,7 +172,25 @@ final class RealtimeTests: XCTestCase {
     }
 
     func testHandsFreeRecoversAfterQuietStandby() throws {
+        try checkHandsFreeRecovery()
+    }
+
+    func testLiteUsesItsOwnEngineAndRecoversAfterQuietStandby() throws {
+        let base = models.noise.deletingLastPathComponent()
+        guard let lite = ModelFiles.at(directory: base, profile: .lite) else {
+            throw XCTSkip("Run scripts/fetch-deps.sh --with-lite")
+        }
+        let standardKey = VoiceEngineCache.key(for: voiceSample, mode: .isolation)
+        XCTAssertNotEqual(standardKey, VoiceEngineCache.key(for: voiceSample, selection: lite.selection, mode: .isolation))
+        XCTAssertNotEqual(standardKey, VoiceEngineCache.key(for: voiceSample, mode: .verification))
         try warmUp()
+        models = lite
+        try checkHandsFreeRecovery()
+        XCTAssertNil(VoiceEngineCache.shared.cached(key: standardKey))
+    }
+
+    private func checkHandsFreeRecovery() throws {
+        try warmUp(mode: .verified)
         let harness = Harness(models: models, voiceSample: voiceSample, verifySpeaker: true, handsFree: true)
         defer { harness.stop() }
         let phrase = Array(speech.prefix(4 * Self.rate))
@@ -199,7 +217,7 @@ final class RealtimeTests: XCTestCase {
     }
 
     func testVerifiedModeMutesWhenVoiceModelFallsBehind() throws {
-        try warmUp()
+        try warmUp(mode: .verified)
         let harness = Harness(models: models, voiceSample: voiceSample, verifySpeaker: true)
         defer { harness.stop() }
         harness.processor.setExtraVoiceDelayForTesting(0.12)
@@ -231,9 +249,9 @@ final class RealtimeTests: XCTestCase {
     }
 
     /// Loads the voice model for `voiceSample` into the shared cache and waits.
-    private func warmUp() throws {
-        let key = VoiceEngineCache.key(for: voiceSample)
-        VoiceEngineCache.shared.preload(sample: voiceSample, models: models)
+    private func warmUp(mode: VoiceMode = .isolation) throws {
+        let key = VoiceEngineCache.key(for: voiceSample, selection: models.selection, mode: mode)
+        VoiceEngineCache.shared.preload(sample: voiceSample, models: models, mode: mode)
         let deadline = Date().addingTimeInterval(30)
         while VoiceEngineCache.shared.cached(key: key) == nil, Date() < deadline { usleep(50_000) }
         XCTAssertNotNil(VoiceEngineCache.shared.cached(key: key), "preload did not finish")
@@ -276,7 +294,7 @@ final class RealtimeTests: XCTestCase {
     final class Harness {
         let io = vi_io_create(65536, 65536, 8192)!
         let processor: Processor
-        var options = ProcessingOptions(enabled: true, removeNoise: true, onlyMyVoice: true, chunkMs: 40)
+        var options = ProcessingOptions(enabled: true, removeNoise: true, extractVoice: true, chunkMs: 40)
         /// Output samples, when `capture` is on.
         var capture = false
         var captured: [Float] = []

@@ -19,6 +19,8 @@ run_test() {
 }
 
 run_test voice_gate "$sources/VoiceGate.swift"
-run_test dictation_timing "$sources/DictationTiming.swift"
+run_test voice_mode "$sources/VoiceMode.swift"
+run_test noise_reduction "$sources/NoiseReduction.swift"
+run_test dictation_timing "$sources/NoiseReduction.swift" "$sources/DictationTiming.swift"
 run_test hands_free "$sources/VoiceGate.swift" "$sources/HandsFreeDictation.swift"
 run_test wetype "$sources/WeTypeShortcut.swift" "$sources/AudioDevices.swift"

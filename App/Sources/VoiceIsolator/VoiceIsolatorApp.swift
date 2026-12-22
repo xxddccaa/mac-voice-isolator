@@ -107,7 +107,7 @@ enum DictationWindow {
         if window == nil {
             let host = NSHostingController(rootView: DictationView().environmentObject(controller))
             let panel = NSWindow(contentViewController: host)
-            panel.title = "微信听写 · 首尾测试"
+            panel.title = "微信听写 · 链路与首尾测试"
             panel.styleMask = [.titled, .closable]
             panel.isReleasedWhenClosed = false
             panel.isRestorable = false
@@ -129,25 +129,78 @@ enum DictationWindow {
     }
 }
 
+private struct PanelSize: ViewModifier {
+    let width: CGFloat
+
+    func body(content: Content) -> some View {
+        ViewThatFits(in: .vertical) {
+            content.fixedSize(horizontal: false, vertical: true)
+            ScrollView { content }
+        }
+        .frame(width: width)
+        .frame(maxHeight: (NSScreen.main?.visibleFrame.height ?? 800) - 60)
+    }
+}
+
 struct DictationView: View {
+    private enum Page { case timing, chains, noise }
+
     @EnvironmentObject var controller: AppController
     @FocusState private var focused: Int?
-    @State private var text = ["", "", ""]
+    @State private var page = Page.timing
+    @State private var text = Array(repeating: "", count: 10)
     private let steps = ["照常：按住 Win 就说，说完立即松开。",
                          "只留句尾：按住就说，说完等 2 秒再松开。",
-                         "首尾都留：按住等半秒再说，说完等 2 秒再松开。"]
+                         "首尾都留：按住等半秒再说，说完等 2 秒再松开。",
+                         "标准 + 软件关闭", "标准 + 软件始终开启",
+                         "语音突显 + 软件自动", "语音突显 + 软件始终开启",
+                         "组合 A", "组合 B", "组合 C"]
+    private var rows: Range<Int> {
+        switch page {
+        case .timing: return 0..<3
+        case .noise: return 3..<7
+        case .chains: return 7..<10
+        }
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("三次都读同一句").font(.title2.bold())
+        VStack(alignment: .leading, spacing: 12) {
+            Picker("测试内容", selection: $page) {
+                Text("首尾时间").tag(Page.timing)
+                Text("链路对比").tag(Page.chains)
+                Text("降噪对比").tag(Page.noise)
+            }
+            .pickerStyle(.segmented).labelsHidden()
+            .disabled(controller.noiseRoute != nil)
             Text("七点出发，八点到站，九点开会。")
                 .font(.title2).padding(12).frame(maxWidth: .infinity, alignment: .leading)
                 .background(.quaternary, in: RoundedRectangle(cornerRadius: 10))
-            Text("切到微信输入法，依次点进三个框听写。对比每行开头的“七点”和结尾的“开会”。")
-                .fixedSize(horizontal: false, vertical: true)
-            ForEach(steps.indices, id: \.self) { index in
+            switch page {
+            case .chains:
+                NoiseReductionPicker()
+                ModelProfilePicker()
+                ChainControls()
+                Text("每次选好组合后，点一个新框，按住 Win 等半秒再读，读完等 2 秒松开。每行保留当时的链路，最后选中的设置会继续生效。")
+                    .fixedSize(horizontal: false, vertical: true)
+            case .noise:
+                NoiseReductionPicker()
+                Text(controller.chainDescription).font(.caption).foregroundStyle(.secondary)
+                Text("按每行提示手动选好组合，再点框听写。按住 Win 等半秒再读，读完等 2 秒松开。对照实际模式和首尾字。软件选项会保留，测完请选回日常设置。")
+                    .fixedSize(horizontal: false, vertical: true)
+            case .timing:
+                Text("切到微信输入法，依次点进三个框听写。对比每行开头的“七点”和结尾的“开会”。")
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            ForEach(rows, id: \.self) { index in
                 VStack(alignment: .leading, spacing: 5) {
-                    Text("\(index + 1). \(steps[index])").font(.headline)
+                    HStack {
+                        Text("\(index - rows.lowerBound + 1). \(steps[index])").font(.headline)
+                        if page != .timing, let result = controller.dictationResults[index] {
+                            Spacer()
+                            Text(page == .chains ? result.chainLabel : result.noiseLabel)
+                                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
                     TextField("点这里，再按住 Win 说话", text: $text[index])
                         .textFieldStyle(.roundedBorder).controlSize(.large)
                         .autocorrectionDisabled().focused($focused, equals: index)
@@ -156,19 +209,22 @@ struct DictationView: View {
                 }
             }
             Divider()
-            Text("本工具只在本机记录时间和异常次数，不存录音或听写文字，不替换声纹。微信仍照常处理语音。时间从检测到收音开始，按音量估算，背景声也会影响结果。")
+            Text("时间从检测到收音开始，按音量估算，背景声也会影响结果。测试结果和文字只在本窗口显示，不保存录音或文字。微信仍照常处理语音。")
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             HStack {
                 if let error = controller.errorText { Text(error).foregroundStyle(.orange) }
                 else if !controller.isEnabled || controller.isRecording || controller.isTesting {
                     Text("请开启隔离器并结束本机试音和声纹录入。").foregroundStyle(.orange)
+                } else if controller.mode.needsSample && !controller.hasVoiceSample {
+                    Text("所选链路需要先录入声音，当前保持静音。").foregroundStyle(.orange)
                 } else if !controller.isIdle { Label("正在收音", systemImage: "mic.fill").foregroundStyle(.green) }
                 Spacer()
                 Button("关闭并清空") { NSApp.keyWindow?.close() }
             }
         }
-        .padding(22).frame(width: 550).fixedSize(horizontal: false, vertical: true)
+        .padding(20).modifier(PanelSize(width: 562))
         .onAppear { focused = 0; controller.dictationRow = 0 }
+        .onChange(of: page) { _ in focused = rows.lowerBound }
         .onChange(of: focused) { controller.dictationRow = $0 }
     }
 }
@@ -179,7 +235,7 @@ struct MenuView: View {
     @EnvironmentObject var c: AppController
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Text("Mac Voice Isolator").font(.headline)
                 Spacer()
@@ -190,18 +246,6 @@ struct MenuView: View {
             }
 
             status
-
-            if c.systemVoiceIsolationOn && c.isEnabled {
-                VStack(alignment: .leading, spacing: 4) {
-                    Label("系统也在做语音突显", systemImage: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.orange).font(.callout)
-                    Text("两次过滤会截断声音，请把 macOS 麦克风模式设为标准。")
-                        .font(.caption).foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Button("更改麦克风模式…") { c.openMicModePicker() }
-                        .buttonStyle(.link)
-                }
-            }
 
             Divider()
 
@@ -217,18 +261,13 @@ struct MenuView: View {
             .pickerStyle(.menu)
             .disabled(c.isRecording)
 
-            Toggle("去除环境噪声", isOn: $c.removeNoise)
-                .disabled(!c.isEnabled || c.isRecording)
+            NoiseReductionPicker()
+
+            ModelProfilePicker()
 
             VStack(alignment: .leading, spacing: 8) {
-                Picker("过滤模式", selection: $c.mode) {
-                    Text("不筛人声").tag(VoiceMode.noise)
-                    Text("仅提取").tag(VoiceMode.isolation)
-                    Text("双重过滤").tag(VoiceMode.verified)
-                }
-                .labelsHidden().pickerStyle(.segmented)
-                .disabled(!c.isEnabled || c.isRecording || c.isTesting)
-                if c.mode == .verified {
+                ChainControls()
+                if c.mode.verifies {
                     VerificationStatus()
                     Toggle("免按键听写", isOn: Binding(get: { c.handsFreeEnabled }, set: c.setHandsFree))
                         .toggleStyle(.switch)
@@ -252,9 +291,6 @@ struct MenuView: View {
                          : "聚焦普通输入框时开启麦克风，在本机核验声纹，匹配后自动按住左 Command，无需唤醒词。")
                         .font(.caption).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
-                } else {
-                    Text(c.mode == .noise ? "所有人声都可能传出。" : "仅提取目标人声，模型暂停时会传出其他声音。")
-                        .font(.caption).foregroundStyle(.orange)
                 }
                 Button(c.hasVoiceSample ? "本机试音或重新录入…" : "录入我的声音（12 秒）…") {
                     EnrollmentWindow.show(controller: c)
@@ -271,7 +307,7 @@ struct MenuView: View {
             Divider()
 
             if !c.handsFreeEnabled {
-                Text("微信输入法请选择 **Voice Isolator Microphone**。双重过滤时，先试说完等 1 秒再松键；若漏尾字，再延长。")
+                Text(c.mode.verifies ? "微信请选择 **Voice Isolator Microphone**。核验有延迟，先试说完等 1 秒再松键。" : "微信请选择 **Voice Isolator Microphone**，按住快捷键听写。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -283,14 +319,14 @@ struct MenuView: View {
                 } label: {
                     Label("设置…", systemImage: "gearshape")
                 }
-                Button("听写首尾测试…") { DictationWindow.show(controller: c) }
+                Button("听写对比测试…") { DictationWindow.show(controller: c) }
                     .disabled(!c.isEnabled || c.isRecording || c.isTesting || c.handsFreeEnabled)
                 Spacer()
                 Button("退出") { NSApp.terminate(nil) }
             }
         }
         .padding(14)
-        .frame(width: 344)
+        .modifier(PanelSize(width: 374))
     }
 
     @ViewBuilder
@@ -324,6 +360,107 @@ struct MenuView: View {
     }
 }
 
+struct NoiseReductionPicker: View {
+    @EnvironmentObject var controller: AppController
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Picker("软件降噪", selection: $controller.noiseReduction) {
+                Text("自动").tag(NoiseReductionMode.automatic)
+                Text("始终开启").tag(NoiseReductionMode.always)
+                Text("关闭").tag(NoiseReductionMode.off)
+            }
+            .pickerStyle(.segmented)
+            .help("自动：系统语音突显生效时跳过软件降噪，不改变人声提取或声纹核验。")
+            HStack {
+                if let route = controller.noiseRoute {
+                    Text(route.label)
+                } else {
+                    Text(controller.noiseReduction == .automatic ? "语音突显生效时跳过软件降噪" : "收音时显示实际降噪组合")
+                }
+                Spacer(minLength: 4)
+                Button("系统模式…") { controller.openMicModePicker() }.buttonStyle(.link)
+            }
+            .font(.caption).foregroundStyle(.secondary)
+            if controller.noiseRoute?.stacked == true {
+                Text("两层降噪可能漏字，可试「自动」。").font(.caption).foregroundStyle(.orange)
+            }
+        }
+        .disabled(!controller.isEnabled || controller.isRecording)
+    }
+}
+
+struct ChainControls: View {
+    @EnvironmentObject var controller: AppController
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 14) {
+                Toggle("人声提取", isOn: Binding(get: { controller.mode.extracts }, set: {
+                    controller.selectChain(VoiceMode(extract: $0, verify: controller.mode.verifies))
+                }))
+                .help("VoxLock 从混音中提取你的人声，适合旁人也在说话时使用。")
+                Toggle("声纹核验", isOn: Binding(get: { controller.mode.verifies }, set: {
+                    controller.selectChain(VoiceMode(extract: controller.mode.extracts, verify: $0))
+                }))
+                .help("CAM++ 只放行通过核验的片段，保留约 480 毫秒音频。免按键听写需要此项。")
+                Spacer(minLength: 0)
+                Menu("常用组合") {
+                    Button("多人办公室 · 自动降噪 + 提取 + 核验") { controller.selectChain(.verified, noise: .automatic) }
+                    Button("安静独说 · 只核验") { controller.selectChain(.verification, noise: .off) }
+                    Button("手动快说 · 只提取") { controller.selectChain(.isolation, noise: .off) }
+                    Divider()
+                    Button("不筛人声 · 只降噪") { controller.selectChain(.noise, noise: .always) }
+                    Button("不筛人声 · 软件直通") { controller.selectChain(.noise, noise: .off) }
+                }
+                .fixedSize()
+            }
+            .toggleStyle(.switch).controlSize(.small)
+            .foregroundStyle(.primary)
+            .disabled(!controller.canSwitchModels || !controller.isEnabled)
+            Text(controller.chainDescription)
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            if !controller.canSwitchModels && !controller.isRecording {
+                Text(controller.handsFreeEnabled ? "先关闭免按键听写，再切换人声链路或模型。" : "结束收音后可切换人声链路或模型。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            if !controller.isRecording, let warning {
+                Text(warning).font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private var warning: String? {
+        switch controller.mode {
+        case .noise: return "不筛选说话人，所有人声都可能传出。"
+        case .isolation: return controller.hasVoiceSample ? "仅提取，不核验。模型未就绪或过载时可能传出旁人声音。" : "请先录入声音，当前保持静音。"
+        case .verification: return "只核验，不分离。你和旁人同时说话时，两人的声音可能一起通过。"
+        case .verified: return nil
+        }
+    }
+}
+
+struct ModelProfilePicker: View {
+    @EnvironmentObject var controller: AppController
+
+    var body: some View {
+        if controller.liteAvailable {
+            HStack {
+                Picker("模型方案", selection: Binding(get: { controller.modelSelection.uniform }, set: { profile in
+                    if let profile { controller.selectModels(ModelSelection(profile)) }
+                })) {
+                    Text("标准").tag(ModelProfile?.some(.standard))
+                    Text("轻量").tag(ModelProfile?.some(.lite))
+                    if controller.modelSelection.uniform == nil { Text("混搭").tag(ModelProfile?.none) }
+                }
+                .pickerStyle(.segmented)
+                .disabled(!controller.canSwitchModels)
+                Button("分项…") { SettingsWindow.show(controller: controller) }.buttonStyle(.link)
+            }
+        }
+    }
+}
+
 struct VerificationStatus: View {
     @EnvironmentObject var controller: AppController
 
@@ -342,7 +479,7 @@ struct VerificationStatus: View {
                 Label("上次听写处理过慢，部分声音已静音。请降低电脑负载后重试。", systemImage: "exclamationmark.triangle")
                     .foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
             } else if controller.isIdle {
-                Label("人声提取与声纹核验并行，停顿后重新确认", systemImage: "person.wave.2")
+                Label(controller.mode.extracts ? "提取与核验并行，停顿后重新确认" : "仅核验声纹，停顿后重新确认", systemImage: "person.wave.2")
             } else {
                 HStack {
                     Label(controller.speakerAccepted ? "核验通过" : "未确认，静音中",
@@ -364,8 +501,35 @@ struct VerificationStatus: View {
 struct SettingsView: View {
     @EnvironmentObject var c: AppController
 
+    private func stage(_ key: WritableKeyPath<ModelSelection, ModelProfile>) -> Binding<ModelProfile> {
+        Binding(get: { c.modelSelection[keyPath: key] }, set: { profile in
+            var selection = c.modelSelection
+            selection[keyPath: key] = profile
+            c.selectModels(selection)
+        })
+    }
+
     var body: some View {
         Form {
+            if c.liteAvailable {
+                Section("分项模型") {
+                    Picker("软件降噪", selection: stage(\.noise)) {
+                        Text("DPDFNet2 · 48 kHz").tag(ModelProfile.standard)
+                        Text("GTCRN · 16 kHz").tag(ModelProfile.lite)
+                    }
+                    Picker("人声提取", selection: stage(\.extraction)) {
+                        Text("VoxLock · 标准").tag(ModelProfile.standard)
+                        Text("VoxLock x5 Mask · 轻量").tag(ModelProfile.lite)
+                    }
+                    Picker("声纹核验", selection: stage(\.verification)) {
+                        Text("CAM++ · FP32").tag(ModelProfile.standard)
+                        Text("CAM++ · FP16").tag(ModelProfile.lite)
+                    }
+                    Text(c.canSwitchModels ? "只选择模型，不会打开已关闭的环节。菜单栏可一键切回整套方案。" : "关闭免按键、结束收音后可更改。也可在本机试音中切换。")
+                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+                .disabled(!c.canSwitchModels)
+            }
             Picker("声纹门槛", selection: $c.threshold) {
                 Text("宽松 · 0.25").tag(0.25)
                 Text("标准 · 0.35").tag(0.35)
@@ -453,7 +617,11 @@ struct EnrollmentView: View {
                 .background(RoundedRectangle(cornerRadius: 8).fill(Color.secondary.opacity(0.1)))
                 .fixedSize(horizontal: false, vertical: true)
 
-            if !c.isTesting {
+            if c.isTesting {
+                ModelProfilePicker()
+                NoiseReductionPicker()
+                ChainControls()
+            } else {
                 Text("靠近麦克风，尽量避开同事说话的时段。按平时语速读满 12 秒。保存的是本机声音样本，可随时删除。")
                     .font(.caption).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -466,8 +634,7 @@ struct EnrollmentView: View {
                 Text(error).foregroundStyle(.orange)
             } else if c.isTesting {
                 LevelRow(label: "过滤后", level: c.outputLevel)
-                if c.mode == .verified { VerificationStatus() }
-                else { Text("当前未启用双重过滤，请在菜单栏切换模式。") }
+                if c.mode.verifies { VerificationStatus() }
             } else if c.isRecording {
                 ProgressView(value: c.recordProgress) {
                     Text(secondsLeft > 0 ? "正在录入，请继续说话… 还剩 \(secondsLeft) 秒" : "正在核对三段声音…")
@@ -504,8 +671,7 @@ struct EnrollmentView: View {
             }
         }
         .padding(24)
-        .frame(width: 492)
-        .fixedSize(horizontal: false, vertical: true)
+        .modifier(PanelSize(width: 492))
     }
 
     private var secondsLeft: Int {

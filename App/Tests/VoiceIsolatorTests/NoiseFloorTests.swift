@@ -31,6 +31,30 @@ final class NoiseFloorTests: XCTestCase {
         }
     }
 
+    func testLiteDryMixAlignmentAndContinuousOutput() throws {
+        let base = model.deletingLastPathComponent()
+        guard let lite = ModelFiles.at(directory: base, profile: .lite) else {
+            throw XCTSkip("Run scripts/fetch-deps.sh --with-lite")
+        }
+        let speech = Array(try RealtimeTests.fixture().prefix(Self.rate * 8))
+        let converter = try XCTUnwrap(StreamResampler(from: 48000, to: 16000))
+        let downsampled = converter.process(speech)
+        for chunkMs in [20, 40, 80] {
+            let noise = try XCTUnwrap(StreamingDenoiser.noiseSuppressor(model: lite.noise, profile: .lite))
+            XCTAssertEqual(noise.modelSampleRate, 16000)
+            let wet = Self.run(downsampled, chunk: chunkMs * 16) { noise.process($0, sampleRate: 16000) }
+            XCTAssertEqual(Self.bestLag(out: wet, input: downsampled), 0)
+            let stage = try XCTUnwrap(NoiseStage(models: lite))
+            for _ in 0..<2 {
+                let output = Self.run(speech, chunk: chunkMs * 48) { stage.process($0) }
+                XCTAssertLessThan(abs(output.count - speech.count), Self.rate / 20)
+                XCTAssertTrue(output.allSatisfy(\.isFinite))
+                XCTAssertGreaterThan(Self.db(output), -60)
+                stage.reset()
+            }
+        }
+    }
+
     /// Ungated, the floor caps the cut at exactly the limit.
     func testUngatedFloorCapsAtTheLimit() throws {
         let noise = Self.whiteNoise(seconds: 4)
@@ -147,7 +171,7 @@ final class NoiseFloorChainTests: XCTestCase {
         var g = SystemRandomNumberGenerator()
         let noise = (0..<inputRate * 2).map { _ in Float.random(in: -0.05...0.05, using: &g) }
         let h = RealtimeTests.Harness(models: models, voiceSample: Array(try RealtimeTests.fixture().prefix(RealtimeTests.rate * 12)), inputRate: inputRate)
-        h.options.onlyMyVoice = false
+        h.options.extractVoice = false
         h.processor.update(options: h.options)
         h.capture = true
         _ = h.run(input: noise, seconds: 6)

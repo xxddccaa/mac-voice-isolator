@@ -8,7 +8,7 @@ command -v swift >/dev/null || { echo "Swift not found. Install Xcode or run: xc
 command -v clang++ >/dev/null || { echo "clang++ not found. Run: xcode-select --install"; exit 1; }
 [[ "$(uname -m)" == "arm64" ]] || echo "Warning: this build targets Apple Silicon (arm64)."
 
-"$ROOT/scripts/fetch-deps.sh"
+"$ROOT/scripts/fetch-deps.sh" "$@"
 
 echo "==> Building driver"
 "$ROOT/scripts/build-driver.sh"
@@ -22,7 +22,11 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/Models"
 cp "$BIN" "$APP/Contents/MacOS/VoiceIsolator"
 cp App/Resources/Info.plist "$APP/Contents/Info.plist"
-cp -R App/Vendor/models/ "$APP/Contents/Resources/Models/"
+cp -R App/Vendor/models/{dpdfnet2_48khz_hr.onnx,speaker-campplus.onnx,voxlock} "$APP/Contents/Resources/Models/"
+if [[ ${1:-} == --with-lite ]]; then
+  cp -R App/Vendor/models/lite "$APP/Contents/Resources/Models/"
+  cp THIRD_PARTY_NOTICES.md "$APP/Contents/Resources/"
+fi
 [[ -f App/Resources/AppIcon.icns ]] && cp App/Resources/AppIcon.icns "$APP/Contents/Resources/"
 
 codesign --force --sign - --timestamp=none "$APP"

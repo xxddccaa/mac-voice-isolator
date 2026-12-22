@@ -7,6 +7,8 @@ APP="Mac Voice Isolator.app"
 DRIVER="VoiceIsolator.driver"
 [[ -d "$APP" && -d "$DRIVER" ]] || { echo "Run this from the unzipped release folder."; exit 1; }
 [[ "$(uname -m)" == "arm64" ]] || { echo "This build is for Apple Silicon Macs."; exit 1; }
+codesign --verify --deep --strict "$APP"
+codesign --verify --deep --strict "$DRIVER"
 
 # Downloaded files are quarantined; these are ad-hoc signed, not notarized.
 xattr -dr com.apple.quarantine "$APP" "$DRIVER" 2>/dev/null || true
@@ -28,8 +30,8 @@ cp -R "$APP" /Applications/
 open "/Applications/$APP"
 
 echo
-echo "Done. Click the waveform icon in the menu bar, train your voice,"
-echo "then pick \"Voice Isolator Microphone\" as the mic in your call app."
+echo "安装完成。在菜单栏录入声音或使用已有样本，"
+echo "然后在微信输入法中选择 Voice Isolator Microphone。"
 echo
 echo "To uninstall later (app, virtual mic driver and voice sample), run:"
 echo "  \"$PWD/uninstall.sh\""

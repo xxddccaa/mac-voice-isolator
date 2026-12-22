@@ -1,0 +1,17 @@
+profile,scene,threshold,chunk_ms,load_ms,cpu_s,active1_ticks,active2_ticks,first1_ms,first2_ms,queue1_ms,queue2_ms,underruns,discards,backlog_drops,noise1,noise2,last1_ms,last2_ms,voice_mode
+lite,repeat,0.25,20,387,2.189643,304,304,570,570,560,540,2,0,0,false,false,4550,4550,verification
+lite,overlap,0.25,20,0,2.024514,0,385,-1,550,-1,530,2,0,0,false,false,-1,4550,verification
+lite,repeat,0.25,20,0,3.725517,303,306,620,610,600,580,2,0,0,true,true,4590,4580,verification
+lite,overlap,0.25,20,0,3.660791,0,385,-1,590,-1,560,2,0,0,true,true,-1,4590,verification
+lite,repeat,0.25,20,513,6.169739,300,307,750,750,640,620,0,0,0,false,false,4720,4720,verified
+lite,overlap,0.25,20,0,6.272185,0,311,-1,720,-1,640,0,0,0,false,false,-1,4720,verified
+lite,repeat,0.25,20,0,6.905634,285,306,890,780,780,660,0,0,0,true,true,4770,4760,verified
+lite,overlap,0.25,20,0,6.413205,0,309,-1,760,-1,660,0,0,0,true,true,-1,4760,verified
+lite,repeat,0.25,20,121,7.658436,300,307,260,260,-1,-1,0,0,0,false,false,4230,4230,isolation
+lite,overlap,0.25,20,0,7.73276,15,313,250,250,-1,-1,0,0,0,false,false,3760,4240,isolation
+lite,repeat,0.25,20,0,7.944211,285,310,410,310,-1,-1,0,0,0,true,true,4290,4290,isolation
+lite,overlap,0.25,20,0,8.212194,8,314,300,290,-1,-1,0,0,0,true,true,3800,4290,isolation
+lite,repeat,0.25,20,0,0.056602,313,313,70,70,-1,-1,0,0,0,false,false,4050,4050,noise
+lite,overlap,0.25,20,0,0.051958,323,384,60,60,-1,-1,0,0,0,false,false,3910,4050,noise
+lite,repeat,0.25,20,0,2.155286,306,308,120,120,-1,-1,0,0,0,true,true,4100,4100,noise
+lite,overlap,0.25,20,0,2.113911,318,383,110,100,-1,-1,0,0,0,true,true,3950,4100,noise

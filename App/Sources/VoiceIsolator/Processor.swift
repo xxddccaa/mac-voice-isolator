@@ -5,39 +5,62 @@ import Foundation
 /// What the processing threads should do. Copied under a lock by each thread.
 struct ProcessingOptions: Equatable {
     var enabled = true          // false = plain pass-through
-    var removeNoise = true      // DPDFNet
-    var onlyMyVoice = false     // VoxLock, needs a voice sample
+    var removeNoise = true
+    var extractVoice = false
     var chunkMs = 40
     var outputGainDB: Float = 0
     var verifySpeaker = false
     var verificationThreshold: Float = 0.35
+
+    var voiceMode: VoiceMode { VoiceMode(extract: extractVoice, verify: verifySpeaker) }
 }
 
 /// Model files shipped inside the app bundle.
 struct ModelFiles {
+    let selection: ModelSelection
     let noise: URL
     let voxEnroll: URL
     let voxChunk: URL
     let speaker: URL
 
-    static func inBundle() -> ModelFiles? {
+    static func inBundle(profile: ModelProfile = .standard) -> ModelFiles? {
         guard let base = Bundle.main.resourceURL?.appendingPathComponent("Models") else { return nil }
-        return at(directory: base)
+        return at(directory: base, profile: profile)
     }
 
-    static func at(directory base: URL) -> ModelFiles? {
-        let files = ModelFiles(
-            noise: base.appendingPathComponent("dpdfnet2_48khz_hr.onnx"),
-            voxEnroll: base.appendingPathComponent("voxlock/enroll.onnx"),
-            voxChunk: base.appendingPathComponent("voxlock/chunk_int8.onnx"),
-            speaker: base.appendingPathComponent("speaker-campplus.onnx"))
-        let fm = FileManager.default
-        guard fm.fileExists(atPath: files.noise.path),
-              fm.fileExists(atPath: files.voxEnroll.path),
-              fm.fileExists(atPath: files.voxChunk.path)
-        else { return nil }
+    static func at(directory base: URL, profile: ModelProfile = .standard) -> ModelFiles? {
+        let files: ModelFiles
+        switch profile {
+        case .standard:
+            files = ModelFiles(selection: ModelSelection(profile),
+                noise: base.appendingPathComponent("dpdfnet2_48khz_hr.onnx"),
+                voxEnroll: base.appendingPathComponent("voxlock/enroll.onnx"),
+                voxChunk: base.appendingPathComponent("voxlock/chunk_int8.onnx"),
+                speaker: base.appendingPathComponent("speaker-campplus.onnx"))
+        case .lite:
+            let folder = base.appendingPathComponent("lite")
+            files = ModelFiles(selection: ModelSelection(profile),
+                noise: folder.appendingPathComponent("gtcrn_simple.onnx"),
+                voxEnroll: folder.appendingPathComponent("enroll_fp16.onnx"),
+                voxChunk: folder.appendingPathComponent("chunk_q8_mask.onnx"),
+                speaker: folder.appendingPathComponent("campplus_zh_en_fp16.onnx"))
+            guard files.hasSpeakerModel else { return nil }
+        }
+        guard [files.noise, files.voxEnroll, files.voxChunk].allSatisfy({
+            FileManager.default.isReadableFile(atPath: $0.path)
+        }) else { return nil }
         return files
     }
+
+    static func select(_ selection: ModelSelection, standard: ModelFiles?, lite: ModelFiles?) -> ModelFiles? {
+        func files(_ profile: ModelProfile) -> ModelFiles? { profile == .lite ? lite : standard }
+        guard let noise = files(selection.noise), let voice = files(selection.extraction),
+              let verification = files(selection.verification) else { return nil }
+        return ModelFiles(selection: selection, noise: noise.noise, voxEnroll: voice.voxEnroll,
+                          voxChunk: voice.voxChunk, speaker: verification.speaker)
+    }
+
+    var hasSpeakerModel: Bool { FileManager.default.isReadableFile(atPath: speaker.path) }
 }
 
 /// Each ring has exactly one writer and one reader. The voice thread is the
@@ -50,6 +73,7 @@ final class Processor {
     /// work per second of audio (the cause of calls cutting out), 80 ms chunks
     /// with 3 threads about 0.6 s.
     static let minVoiceChunkMs = 80
+    static let minVerificationChunkMs = 40
 
     /// "Only my voice" is paused when the voice model needs more time than real
     /// time over this many chunks in a row (~1 s of audio): the Mac can't run
@@ -117,7 +141,7 @@ final class Processor {
     /// a fallback or a failed load, even if the voice thread missed the off.
     private var voiceRetryVersion = 0
     private var extraVoiceDelay: TimeInterval = 0
-    private var voiceSampleKey: Int?
+    private var voiceSampleKey: VoiceEngineCache.Key?
     private var fallbackRetrySeconds = Processor.fallbackRetrySeconds
     /// Voice model built off the voice thread: (sample version, model or nil).
     private var preparedVoice: (version: Int, engine: VoiceEngine?)?
@@ -162,7 +186,11 @@ final class Processor {
     func update(options newValue: ProcessingOptions) {
         lock.lock()
         if newValue != options {
-            if newValue.onlyMyVoice && !options.onlyMyVoice { voiceRetryVersion += 1 }
+            if newValue.voiceMode != options.voiceMode {
+                voiceSampleVersion += 1
+                voiceRetryVersion += 1
+                voiceSampleKey?.mode = newValue.voiceMode
+            }
             options = newValue
             optionsVersion += 1
         }
@@ -170,10 +198,11 @@ final class Processor {
     }
 
     func update(voiceSample: [Float]?) {
-        let key = voiceSample.map(VoiceEngineCache.key(for:))
+        let key = voiceSample.map { VoiceEngineCache.key(for: $0, selection: models?.selection ?? ModelSelection(.standard)) }
         lock.lock()
         self.voiceSample = voiceSample
         voiceSampleKey = key
+        voiceSampleKey?.mode = options.voiceMode
         voiceSampleVersion += 1
         voiceRetryVersion += 1  // a new sample is a fresh try: clear a speed fallback
         lock.unlock()
@@ -268,10 +297,8 @@ final class Processor {
 
         let inResampler: StreamResampler? =
             inputRate == Double(Self.rate) ? nil : StreamResampler(from: inputRate, to: Double(Self.rate))
-        var noise: StreamingDenoiser?
+        var noise: NoiseStage?
         var inputStandby = VoiceStandby()
-        var dryMix = DelayedDryMix(gain: Self.noiseDryGain, delay: StreamingDenoiser.noiseModelDelaySamples,
-                                   speechGated: true)
         var opts = ProcessingOptions()
         var seenOptions = -1
 
@@ -293,16 +320,13 @@ final class Processor {
             if ov != seenOptions {
                 var error: String?
                 if o.enabled, o.removeNoise, noise == nil {
-                    if let m = models, let d = StreamingDenoiser.noiseSuppressor(model: m.noise) {
-                        noise = d
-                        dryMix.reset()
-                    } else {
+                    noise = models.flatMap(NoiseStage.init(models:))
+                    if noise == nil {
                         error = "Noise model could not be loaded."
                     }
                 }
                 if o.removeNoise != opts.removeNoise {
                     noise?.reset()
-                    dryMix.reset()
                     inputStandby = VoiceStandby()
                 }
                 opts = o
@@ -335,12 +359,9 @@ final class Processor {
                     if let noise {
                         if handsFree, case .wake(let preRoll) = inputStandby.step(out) {
                             noise.reset()
-                            dryMix.reset()
-                            dryMix.push(preRoll)
-                            _ = dryMix.mix(noise.process(preRoll, sampleRate: Self.rate))
+                            _ = noise.process(preRoll)
                         }
-                        dryMix.push(out)
-                        out = dryMix.mix(noise.process(out, sampleRate: Self.rate))
+                        out = noise.process(out)
                     } else if opts.verifySpeaker {
                         out = [Float](repeating: 0, count: chunk)
                     }
@@ -370,20 +391,34 @@ final class Processor {
 
     // MARK: - Voice thread: voice ring -> out ring
 
-    /// A loaded, enrolled and warmed-up VoxLock model.
     final class VoiceEngine {
-        let model: StreamingDenoiser
+        enum Source {
+            case extractor(StreamingDenoiser)
+            case microphone(StreamResampler)
+        }
+
+        let source: Source
         let upsampler: StreamResampler
         let verifier: SpeakerVerifier?
 
-        init(model: StreamingDenoiser, upsampler: StreamResampler, verifier: SpeakerVerifier?) {
-            self.model = model
+        init(source: Source, upsampler: StreamResampler, verifier: SpeakerVerifier?) {
+            self.source = source
             self.upsampler = upsampler
             self.verifier = verifier
         }
 
+        func process(_ samples: [Float]) -> [Float] {
+            switch source {
+            case .extractor(let model): return model.process(samples, sampleRate: Processor.rate)
+            case .microphone(let converter): return converter.process(samples)
+            }
+        }
+
         func reset() {
-            model.reset()
+            switch source {
+            case .extractor(let model): model.reset()
+            case .microphone(let converter): converter.reset()
+            }
             upsampler.reset()
         }
     }
@@ -391,7 +426,7 @@ final class Processor {
     /// Gets VoxLock for one voice sample from the shared cache, loading it
     /// there if needed (slow: model load, enrollment and warm-up, on a
     /// background queue) while the voice thread keeps passing audio through.
-    private func prepareVoice(sample: [Float], key: Int, version: Int) {
+    private func prepareVoice(sample: [Float], key: VoiceEngineCache.Key, version: Int) {
         VoiceEngineCache.shared.load(key: key, sample: sample, models: models) { [weak self] engine in
             guard let self else { return }
             self.lock.lock()
@@ -405,19 +440,23 @@ final class Processor {
 
     /// Loads one VoxLock engine for a voice sample (slow; call off the audio
     /// threads). Nil when the model can't be loaded or the sample is refused.
-    static func loadVoiceEngine(sample: [Float], models: ModelFiles?) -> VoiceEngine? {
-        guard let m = models,
-              let d = StreamingDenoiser.voiceIsolator(
-                  enrollModel: m.voxEnroll, chunkModel: m.voxChunk, threads: voiceModelThreads()),
-              d.setVoiceSample(sample, sampleRate: rate),
-              let up = StreamResampler(from: Double(d.modelSampleRate), to: Double(rate))
-        else { return nil }
-        // The first calls after loading are several times slower than the
-        // rest (up to ~450 ms measured): get them out of the way.
-        let silence = [Float](repeating: 0, count: minVoiceChunkMs * rate / 1000)
-        for _ in 0..<4 { _ = d.process(silence, sampleRate: rate) }
-        let verifier = SpeakerVerifier(model: m.speaker, sample: sample)
-        let engine = VoiceEngine(model: d, upsampler: up, verifier: verifier)
+    static func loadVoiceEngine(sample: [Float], models: ModelFiles?, mode: VoiceMode = .verified) -> VoiceEngine? {
+        guard let models, mode.needsSample, let up = StreamResampler(from: 16000, to: Double(rate)) else { return nil }
+        let source: VoiceEngine.Source
+        if mode.extracts {
+            guard let model = StreamingDenoiser.voiceIsolator(enrollModel: models.voxEnroll, chunkModel: models.voxChunk,
+                                                             threads: voiceModelThreads()),
+                  model.modelSampleRate == 16000, model.setVoiceSample(sample, sampleRate: rate) else { return nil }
+            let silence = [Float](repeating: 0, count: minVoiceChunkMs * rate / 1000)
+            for _ in 0..<4 { _ = model.process(silence, sampleRate: rate) }
+            source = .extractor(model)
+        } else {
+            guard let down = StreamResampler(from: Double(rate), to: 16000) else { return nil }
+            source = .microphone(down)
+        }
+        let verifier = mode.verifies ? SpeakerVerifier(model: models.speaker, sample: sample) : nil
+        guard !mode.verifies || verifier != nil else { return nil }
+        let engine = VoiceEngine(source: source, upsampler: up, verifier: verifier)
         engine.reset()
         return engine
     }
@@ -486,7 +525,7 @@ final class Processor {
             lock.unlock()
             if !keepGoing { break }
 
-            let wanted = opts.enabled && (opts.onlyMyVoice || opts.verifySpeaker) && vs != nil
+            let wanted = opts.enabled && opts.voiceMode.needsSample && vs != nil
 
             let now = DispatchTime.now()
             if retry != seenRetry {
@@ -495,7 +534,7 @@ final class Processor {
                 retryDoublings = 0
                 if failedVersion == requestedVersion { requestedVersion = -1 }  // retry a failed load
             }
-            if let prepared, prepared.version == vv, !(prepared.engine != nil && prepared.engine === engine) {
+            if let prepared, prepared.version == vv, prepared.version != engineVersion {
                 if let e = prepared.engine {
                     engine = e
                     engineVersion = prepared.version
@@ -504,7 +543,7 @@ final class Processor {
                     failedVersion = prepared.version
                 }
                 lock.lock()
-                voiceError = prepared.engine == nil ? "Voice model could not be loaded." : nil
+                voiceError = prepared.engine == nil ? (opts.verifySpeaker ? "人声模型不可用，已静音。请检查模型或重新录入声音。" : "人声提取不可用，当前不筛选说话人。") : nil
                 lock.unlock()
             }
             if wanted, vv != engineVersion, let vkey,
@@ -530,8 +569,7 @@ final class Processor {
             if fallback && now >= retryAt {
                 fallback = false   // try again; the speed check decides afresh
             }
-            let missingVerifier = opts.verifySpeaker && engineVersion == vv && engine?.verifier == nil
-            let voiceActive = wanted && engine != nil && engineVersion == vv && !fallback && !missingVerifier
+            let voiceActive = wanted && engine != nil && engineVersion == vv && !fallback
             if voiceActive {
                 if activeSince == nil { activeSince = now }
                 if let since = activeSince,
@@ -553,9 +591,8 @@ final class Processor {
             }
             wasActive = voiceActive
 
-            let chunk = voiceActive
-                ? max(opts.chunkMs, Self.minVoiceChunkMs) * Self.rate / 1000
-                : opts.chunkMs * Self.rate / 1000
+            let minimum = opts.extractVoice ? Self.minVoiceChunkMs : Self.minVerificationChunkMs
+            let chunk = (voiceActive ? max(opts.chunkMs, minimum) : opts.chunkMs) * Self.rate / 1000
             if chunk != pacedChunk {
                 applyPacing(chunkSamples: chunk)
                 pacedChunk = chunk
@@ -563,7 +600,6 @@ final class Processor {
             lock.lock()
             voiceFallback = fallback
             voiceActiveNow = voiceActive
-            if missingVerifier { voiceError = "声纹模型不可用，已静音。请重新录入声音或检查模型文件。" }
             if resetVoice || !voiceActive || !opts.verifySpeaker {
                 speakerScore = nil
                 speakerAccepted = false
@@ -627,20 +663,20 @@ final class Processor {
                             loadEMA *= 0.9
                             continue
                         case .wake(let preRoll):
-                            _ = engine.model.process(preRoll, sampleRate: Self.rate)
+                            _ = engine.process(preRoll)
                         case .process:
                             break
                         }
                     }
-                    let isolated = engine.model.process(block, sampleRate: Self.rate)
+                    let speech = engine.process(block)
                     if extraDelay > 0 { Thread.sleep(forTimeInterval: extraDelay) }
                     if opts.verifySpeaker {
                         deliverVerified(engine, wait: true)
-                        verification.submit(isolated, threshold: opts.verificationThreshold) { [verifier = engine.verifier] in
+                        verification.submit(speech, threshold: opts.verificationThreshold) { [verifier = engine.verifier] in
                             verifier?.score($0)
                         }
                     } else {
-                        write(engine.upsampler.process(isolated), gainDB: opts.outputGainDB)
+                        write(engine.upsampler.process(speech), gainDB: opts.outputGainDB)
                     }
                     let elapsed = Double(DispatchTime.now().uptimeNanoseconds - started) / 1e9
                     loadEMA = loadEMA * 0.9 + elapsed / (Double(chunk) / Double(Self.rate)) * 0.1
@@ -765,21 +801,27 @@ final class Processor {
 final class VoiceEngineCache {
     static let shared = VoiceEngineCache()
 
-    private let lock = NSLock()
-    private var current: (key: Int, engine: Processor.VoiceEngine)?
-    private var waiting: [Int: [(Processor.VoiceEngine?) -> Void]] = [:]
-    /// The sample asked for last: only its engine may be cached, so an older
-    /// load finishing late can't replace it, and a deleted one is never kept.
-    private var newestKey: Int?
-
-    static func key(for sample: [Float]) -> Int {
-        var h = Hasher()
-        h.combine(sample.count)
-        sample.withUnsafeBytes { h.combine(bytes: $0) }
-        return h.finalize()
+    struct Key: Hashable {
+        let sampleHash: Int
+        let selection: ModelSelection
+        var mode: VoiceMode
     }
 
-    func cached(key: Int) -> Processor.VoiceEngine? {
+    private let lock = NSLock()
+    private var current: (key: Key, engine: Processor.VoiceEngine)?
+    private var waiting: [Key: [(Processor.VoiceEngine?) -> Void]] = [:]
+    /// The sample asked for last: only its engine may be cached, so an older
+    /// load finishing late can't replace it, and a deleted one is never kept.
+    private var newestKey: Key?
+
+    static func key(for sample: [Float], selection: ModelSelection = ModelSelection(.standard), mode: VoiceMode = .verified) -> Key {
+        var hasher = Hasher()
+        hasher.combine(sample.count)
+        sample.withUnsafeBytes { hasher.combine(bytes: $0) }
+        return Key(sampleHash: hasher.finalize(), selection: selection, mode: mode)
+    }
+
+    func cached(key: Key) -> Processor.VoiceEngine? {
         lock.lock()
         defer { lock.unlock() }
         return current?.key == key ? current?.engine : nil
@@ -787,7 +829,7 @@ final class VoiceEngineCache {
 
     /// Calls `completion` (on a background queue) with the engine for `key`,
     /// loading it unless it is cached or already loading. Nil if it failed.
-    func load(key: Int, sample: [Float], models: ModelFiles?,
+    func load(key: Key, sample: [Float], models: ModelFiles?,
               completion: @escaping (Processor.VoiceEngine?) -> Void) {
         lock.lock()
         newestKey = key
@@ -806,7 +848,7 @@ final class VoiceEngineCache {
         lock.unlock()
 
         DispatchQueue.global(qos: .userInteractive).async { [self] in
-            let engine = Processor.loadVoiceEngine(sample: sample, models: models)
+            let engine = Processor.loadVoiceEngine(sample: sample, models: models, mode: key.mode)
             lock.lock()
             if let engine, key == newestKey { current = (key, engine) }
             let callbacks = waiting.removeValue(forKey: key) ?? []
@@ -825,7 +867,8 @@ final class VoiceEngineCache {
     }
 
     /// Starts loading so the next call can begin in voice mode.
-    func preload(sample: [Float], models: ModelFiles?) {
-        load(key: Self.key(for: sample), sample: sample, models: models) { _ in }
+    func preload(sample: [Float], models: ModelFiles?, mode: VoiceMode = .verified) {
+        let key = Self.key(for: sample, selection: models?.selection ?? ModelSelection(.standard), mode: mode)
+        load(key: key, sample: sample, models: models) { _ in }
     }
 }

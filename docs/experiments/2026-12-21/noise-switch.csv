@@ -1,0 +1,11 @@
+profile,scene,threshold,chunk_ms,load_ms,cpu_s,active1_ticks,active2_ticks,first1_ms,first2_ms,queue1_ms,queue2_ms,underruns,discards,backlog_drops,noise1,noise2,last1_ms,last2_ms,voice_mode
+lite,repeat,0.25,20,490,7.007098,285,306,890,780,780,660,0,0,0,true,true,4770,4760,verified
+lite,overlap,0.25,20,0,6.969096,0,309,-1,770,-1,660,0,0,0,true,true,-1,4770,verified
+lite,repeat,0.25,20,0,5.211733,300,307,750,750,640,620,0,0,0,false,false,4720,4720,verified
+lite,overlap,0.25,20,0,6.437823,0,311,-1,720,-1,620,0,0,0,false,false,-1,4720,verified
+lite,repeat,0.25,20,0,6.495471,300,307,750,750,640,620,0,0,0,false,false,4720,4720,verified
+lite,overlap,0.25,20,0,5.652269,0,311,-1,710,-1,620,0,0,0,false,false,-1,4710,verified
+lite,repeat,0.25,20,0,6.961066,285,306,900,790,780,660,0,0,0,true,true,4780,4770,verified
+lite,overlap,0.25,20,0,6.549286,0,309,-1,770,-1,660,0,0,0,true,true,-1,4770,verified
+lite,switch,0.25,20,0,6.590825,285,311,890,750,780,660,0,0,0,true,false,4770,4730,verified
+lite,switch,0.25,20,0,6.738467,300,307,750,750,650,660,0,0,0,false,true,4720,4730,verified

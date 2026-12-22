@@ -18,6 +18,15 @@ struct DictationTimingTest {
         let silent = short.finish(at: 30.5, glitches: 0)
         precondition(silent.firstOutputMs == nil && silent.outputTailMs == nil)
         precondition(silent.inputTailMs == 0 && silent.glitches == 0)
+        let system = NoiseReductionMode.automatic.route(for: .voiceIsolation)
+        var comparison = DictationTiming(start: 40, noise: system, chain: "系统突显 → CAM++ FP16 · 门槛 0.25")
+        comparison.observeNoise(NoiseReductionMode.off.route(for: .voiceIsolation))
+        precondition(comparison.finish(at: 41, glitches: 0).noiseLabel == system.label)
+        precondition(comparison.finish(at: 41, glitches: 0).chainLabel == "系统突显 → CAM++ FP16 · 门槛 0.25")
+        comparison.observeNoise(NoiseReductionMode.automatic.route(for: .standard))
+        comparison.observeNoise(system)
+        precondition(comparison.finish(at: 42, glitches: 0).noiseLabel.contains("重测"))
+        precondition(comparison.finish(at: 42, glitches: 0).chainLabel.contains("重测"))
         print("Dictation timing: first output, end gaps, silence and session reset passed")
     }
 }
