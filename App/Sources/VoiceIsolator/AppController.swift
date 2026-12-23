@@ -77,6 +77,7 @@ final class AppController: ObservableObject {
     @Published var outputGainDB: Double { didSet { save(); pushOptions() } }
     @Published var selectedInputUID: String { didSet { save(); restart() } }
     @Published var handsFreeSilence: Double { didSet { defaults.set(handsFreeSilence, forKey: "handsFreeSilence") } }
+    @Published private(set) var handsFreeShortcut: WeTypeShortcutKey = .leftCommand
     @Published private var handsFreeSession = HandsFreeSession()
     var handsFreeEnabled: Bool { handsFreeSession.enabled }
     @Published private(set) var handsFreeMessage: String?
@@ -205,6 +206,9 @@ final class AppController: ObservableObject {
         selectedInputUID = defaults.string(forKey: "selectedInputUID") ?? ""
         let silence = defaults.double(forKey: "handsFreeSilence")
         handsFreeSilence = [0.8, 1.2, 2.0].contains(silence) ? silence : 1.2
+        let savedShortcut = WeTypeShortcutKey(defaults: defaults)
+        handsFreeShortcut = savedShortcut
+        shortcut.key = savedShortcut
 
         modelSelection = ModelSelection(defaults: defaults, liteAvailable: liteAvailable)
         modelsFound = models?.hasSpeakerModel == true
@@ -451,11 +455,11 @@ final class AppController: ObservableObject {
                 clearHandsFree("accessibility", message: "辅助功能权限已关闭，免按键听写已停止。")
                 return
             }
-            if let problem = WeTypeSettings.problem() {
+            if let problem = WeTypeSettings.problem(expected: handsFreeShortcut) {
                 if problem == .unavailable {
                     retryHandsFree("wetype_settings_unavailable", "暂时无法读取微信输入法设置，已暂停，稍后自动重试。")
                 } else {
-                    clearHandsFree("wetype_settings", message: problem.rawValue)
+                    clearHandsFree("wetype_settings", message: problem.message)
                 }
                 return
             }
@@ -522,6 +526,17 @@ final class AppController: ObservableObject {
         }
     }
 
+    func selectHandsFreeShortcut(_ next: WeTypeShortcutKey) {
+        guard !handsFreeEnabled, next != handsFreeShortcut else { return }
+        let previous = handsFreeShortcut
+        handsFreeShortcut = next
+        next.save(to: defaults)
+        shortcut.key = next
+        if case .shortcut = WeTypeSettings.problem(expected: previous) {
+            handsFreeMessage = nil
+        }
+    }
+
     func setHandsFree(_ enabled: Bool) {
         guard enabled else {
             if handsFreeEnabled {
@@ -540,8 +555,8 @@ final class AppController: ObservableObject {
             handsFreeMessage = "请先结束当前收音，再打开免按键听写。"
             return
         }
-        if let problem = WeTypeSettings.problem() {
-            handsFreeMessage = problem.rawValue
+        if let problem = WeTypeSettings.problem(expected: handsFreeShortcut) {
+            handsFreeMessage = problem.message
             return
         }
         guard WeTypeShortcut.permitted else {
@@ -594,7 +609,7 @@ final class AppController: ObservableObject {
             weType = readers.present
             listener = readers.exclusive ? .weType : .other
         }
-        handoff.observe(weTypeReading: weType, manualKeyDown: weType && !handsFree.isAutomatic && WeTypeShortcut.manualKeyDown)
+        handoff.observe(weTypeReading: weType, manualKeyDown: weType && !handsFree.isAutomatic && shortcut.manualKeyDown)
     }
 
     private func tickHandsFree(stats: Processor.Stats, output: Float) {
@@ -631,7 +646,7 @@ final class AppController: ObservableObject {
         }
         let action = handsFree.update(now: now, listener: listener, speech: speech, output: output,
                                      focused: shortcut.hasEditor, silence: handsFreeSilence,
-                                     manualKeyDown: listener == .weType && handoff == .clear && WeTypeShortcut.manualKeyDown)
+                                     manualKeyDown: listener == .weType && handoff == .clear && shortcut.manualKeyDown)
         do {
             switch action {
             case .none:
@@ -641,12 +656,12 @@ final class AppController: ObservableObject {
                     if handsFreeMessage != message { handsFreeMessage = message }
                 }
             case .press:
-                if let problem = WeTypeSettings.problem() {
+                if let problem = WeTypeSettings.problem(expected: handsFreeShortcut) {
                     if problem == .unavailable {
                         Self.audioLog.notice("HANDS_FREE pause wetype_settings_unavailable")
                         restart()
                     } else {
-                        disableHandsFree("wetype_settings", problem.rawValue)
+                        disableHandsFree("wetype_settings", problem.message)
                     }
                     return
                 }

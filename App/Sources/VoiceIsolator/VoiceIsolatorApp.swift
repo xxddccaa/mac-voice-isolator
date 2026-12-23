@@ -209,12 +209,17 @@ struct DictationView: View {
     @FocusState private var focused: Int?
     @State private var page = Page.timing
     @State private var text = Array(repeating: "", count: 10)
-    private let steps = ["照常：按住 Win 就说，说完立即松开。",
-                         "只留句尾：按住就说，说完等 2 秒再松开。",
-                         "首尾都留：按住等半秒再说，说完等 2 秒再松开。",
-                         "标准 + 软件关闭", "标准 + 软件始终开启",
-                         "语音突显 + 软件自动", "语音突显 + 软件始终开启",
-                         "组合 A", "组合 B", "组合 C"]
+    private var shortcutLabel: String { controller.handsFreeShortcut.shortName }
+    private var steps: [String] {
+        [
+            "照常：按住 \(shortcutLabel) 就说，说完立即松开。",
+            "只留句尾：按住就说，说完等 2 秒再松开。",
+            "首尾都留：按住等半秒再说，说完等 2 秒再松开。",
+            "标准 + 软件关闭", "标准 + 软件始终开启",
+            "语音突显 + 软件自动", "语音突显 + 软件始终开启",
+            "组合 A", "组合 B", "组合 C"
+        ]
+    }
     private var rows: Range<Int> {
         switch page {
         case .timing: return 0..<3
@@ -240,12 +245,12 @@ struct DictationView: View {
                 NoiseReductionPicker()
                 ModelProfilePicker()
                 ChainControls()
-                Text("每次选好组合后，点一个新框，按住 Win 等半秒再读，读完等 2 秒松开。每行保留当时的链路，最后选中的设置会继续生效。")
+                Text("每次选好组合后，点一个新框，按住 \(shortcutLabel) 等半秒再读，读完等 2 秒松开。每行保留当时的链路，最后选中的设置会继续生效。")
                     .fixedSize(horizontal: false, vertical: true)
             case .noise:
                 NoiseReductionPicker()
                 Text(controller.chainDescription).font(.caption).foregroundStyle(.secondary)
-                Text("按每行提示手动选好组合，再点框听写。按住 Win 等半秒再读，读完等 2 秒松开。对照实际模式和首尾字。软件选项会保留，测完请选回日常设置。")
+                Text("按每行提示手动选好组合，再点框听写。按住 \(shortcutLabel) 等半秒再读，读完等 2 秒松开。对照实际模式和首尾字。软件选项会保留，测完请选回日常设置。")
                     .fixedSize(horizontal: false, vertical: true)
             case .timing:
                 Text("切到微信输入法，依次点进三个框听写。对比每行开头的“七点”和结尾的“开会”。")
@@ -261,7 +266,7 @@ struct DictationView: View {
                                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                         }
                     }
-                    TextField("点这里，再按住 Win 说话", text: $text[index])
+                    TextField("点这里，再按住 \(shortcutLabel) 说话", text: $text[index])
                         .textFieldStyle(.roundedBorder).controlSize(.large)
                         .autocorrectionDisabled().focused($focused, equals: index)
                     Text(controller.dictationResults[index]?.summary ?? "等待听写")
@@ -333,6 +338,13 @@ struct MenuView: View {
                         .toggleStyle(.switch)
                         .disabled(!c.handsFreeEnabled && (!c.isEnabled || !c.hasVoiceSample || !c.micAllowed ||
                             !c.driverInstalled || !c.modelsFound || c.isRecording || c.isTesting || c.isAuditionRecording))
+                    Picker("触发按键", selection: Binding(get: { c.handsFreeShortcut }, set: c.selectHandsFreeShortcut)) {
+                        ForEach(WeTypeShortcutKey.allCases) { key in
+                            Text(key.displayName).tag(key)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                    .disabled(c.handsFreeEnabled)
                     if let message = c.handsFreeMessage {
                         Text(message)
                             .font(.caption).foregroundStyle(c.handsFreeEnabled ? Color.primary : Color.orange)
@@ -348,7 +360,7 @@ struct MenuView: View {
                     }
                     Text(c.handsFreeEnabled
                          ? "在微信输入法的普通输入框中持续听音，尾音送到微信后开始计时。与人交谈前请关闭，锁屏或休眠时自动暂停，解锁后恢复；退出应用后关闭。"
-                         : "聚焦普通输入框时开启麦克风，在本机核验声纹，匹配后自动按住左 Command，无需唤醒词。")
+                         : "聚焦普通输入框时开启麦克风，在本机核验声纹，匹配后自动按住\(c.handsFreeShortcut.displayName)，无需唤醒词。")
                         .font(.caption).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -621,6 +633,17 @@ struct SettingsView: View {
             LabeledContent("模型耗时占比") {
                 CpuLoadLabel(isIdle: c.isIdle, cpu: c.cpuMeter)
             }
+            Picker("免按键触发键", selection: Binding(get: { c.handsFreeShortcut }, set: c.selectHandsFreeShortcut)) {
+                ForEach(WeTypeShortcutKey.allCases) { key in
+                    Text(key.displayName).tag(key)
+                }
+            }
+            .disabled(c.handsFreeEnabled)
+            Text(c.handsFreeEnabled
+                 ? "请先关闭免按键听写，再修改触发按键。"
+                 : "需与微信输入法的「按住说话」单次按住按键一致。")
+                .font(.caption).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
             Toggle("登录时启动", isOn: $c.launchAtLogin)
         }
         .formStyle(.grouped)
