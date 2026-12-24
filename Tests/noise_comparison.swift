@@ -1,5 +1,6 @@
 import AVFoundation
 import Foundation
+import VoiceIsolatorCore
 
 @main
 struct NoiseComparison {

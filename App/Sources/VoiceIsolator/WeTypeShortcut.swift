@@ -106,6 +106,9 @@ enum WeTypeSettings {
     static func problem(expected: WeTypeShortcutKey = .leftCommand) -> Problem? {
         let url = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Application Support/WeType/mmkv/wetype.settings")
+        // Read directly without mtime caching: MMKV mutates its pre-allocated
+        // file in place via writable mmap(), which does not reliably bump mtime
+        // or file size immediately on Darwin.
         guard let data = try? Data(contentsOf: url) else { return .unavailable }
         return problem(in: data, expected: expected)
     }
@@ -152,6 +155,9 @@ final class WeTypeShortcut {
     }
     private var releaseEvent: CGEvent?
     private var target: AXUIElement?
+    private let axQueue = DispatchQueue(label: "VoiceIsolator.AXEditorCheck", qos: .userInitiated)
+    private var editorCheckInFlight = false
+    private var editorGeneration = 0
 
     static var permitted: Bool { AXIsProcessTrusted() && CGPreflightPostEventAccess() }
     var manualKeyDown: Bool {
@@ -165,19 +171,26 @@ final class WeTypeShortcut {
         if AXIsProcessTrustedWithOptions(options as CFDictionary) { _ = CGRequestPostEventAccess() }
     }
 
-    private static func attribute(_ element: AXUIElement, _ key: String) -> CFTypeRef? {
+    private nonisolated static func attribute(_ element: AXUIElement, _ key: String) -> CFTypeRef? {
         var result: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, key as CFString, &result) == .success else { return nil }
         return result
     }
 
-    private static func focusedEditor() -> AXUIElement? {
+    /// Fast main-thread preflight: returns the frontmost external app's PID only
+    /// when WeType is active and secure text input is off.
+    private static func activeWeTypeTargetPID() -> pid_t? {
         guard !IsSecureEventInputEnabled(),
               let app = NSWorkspace.shared.frontmostApplication, app.processIdentifier != getpid(),
               let source = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue(),
               let bundle = TISGetInputSourceProperty(source, kTISPropertyBundleID),
               Unmanaged<CFString>.fromOpaque(bundle).takeUnretainedValue() as String == bundleID else { return nil }
-        let application = AXUIElementCreateApplication(app.processIdentifier)
+        return app.processIdentifier
+    }
+
+    /// Queries Accessibility attributes for `pid`; safe to call off the main thread.
+    private nonisolated static func queryFocusedEditor(pid: pid_t) -> AXUIElement? {
+        let application = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(application, 0.08)
         guard let current = attribute(application, kAXFocusedUIElementAttribute),
               CFGetTypeID(current) == AXUIElementGetTypeID() else { return nil }
@@ -192,15 +205,49 @@ final class WeTypeShortcut {
         return editor
     }
 
-    func refreshEditor() -> Bool {
-        let editor = Self.focusedEditor()
+    private static func focusedEditor() -> AXUIElement? {
+        guard let pid = activeWeTypeTargetPID() else { return nil }
+        return queryFocusedEditor(pid: pid)
+    }
+
+    private func applyEditor(_ editor: AXUIElement?) -> Bool {
         if let target, let editor, CFEqual(target, editor) { return false }
         if target == nil && editor == nil { return false }
         target = editor
         return true
     }
 
+    func refreshEditor() -> Bool {
+        editorGeneration += 1
+        return applyEditor(Self.focusedEditor())
+    }
+
+    /// Refreshes the focused editable element without blocking the main thread on
+    /// Accessibility IPC. Calls `onChange` on the main actor only when focus changed.
+    func refreshEditorAsync(onChange: @escaping @MainActor () -> Void) {
+        guard let pid = Self.activeWeTypeTargetPID() else {
+            editorGeneration += 1
+            if applyEditor(nil) { onChange() }
+            return
+        }
+        guard !editorCheckInFlight else { return }
+        editorCheckInFlight = true
+        let generation = editorGeneration
+        axQueue.async { [weak self] in
+            let editor = Self.queryFocusedEditor(pid: pid)
+            Task { @MainActor in
+                guard let self else { return }
+                self.editorCheckInFlight = false
+                guard self.editorGeneration == generation else { return }
+                // Re-verify secure input / input source did not change while AX IPC ran.
+                let confirmed = Self.activeWeTypeTargetPID() == pid ? editor : nil
+                if self.applyEditor(confirmed) { onChange() }
+            }
+        }
+    }
+
     func forgetEditor() {
+        editorGeneration += 1
         target = nil
     }
 

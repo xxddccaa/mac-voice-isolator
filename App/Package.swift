@@ -26,9 +26,17 @@ let package = Package(
     targets: [
         .target(name: "CAudioIO", path: "Sources/CAudioIO"),
         .target(name: "CSherpaOnnx", path: "Sources/CSherpaOnnx"),
+        .target(
+            name: "VoiceIsolatorCore",
+            path: "Sources/VoiceIsolatorCore",
+            linkerSettings: [
+                .linkedFramework("Foundation"),
+                .linkedFramework("AVFoundation"),
+            ]
+        ),
         .executableTarget(
             name: "VoiceIsolator",
-            dependencies: ["CAudioIO", "CSherpaOnnx"],
+            dependencies: ["VoiceIsolatorCore", "CAudioIO", "CSherpaOnnx"],
             path: "Sources/VoiceIsolator",
             linkerSettings: [
                 .unsafeFlags(["-L", sherpaLibDir] + sherpaLibs.map { "-l" + $0 }),
@@ -41,11 +49,18 @@ let package = Package(
                 .linkedFramework("ServiceManagement"),
             ]
         ),
+        // Fast pure-Swift unit tests (no sherpa-onnx or model files required):
+        //   cd App && swift test --filter VoiceIsolatorCoreTests
+        .testTarget(
+            name: "VoiceIsolatorCoreTests",
+            dependencies: ["VoiceIsolatorCore"],
+            path: "Tests/VoiceIsolatorCoreTests"
+        ),
         // Real-time tests of the processing chain. Need the models from
         // scripts/fetch-deps.sh and take about a minute: cd App && swift test
         .testTarget(
             name: "VoiceIsolatorTests",
-            dependencies: ["VoiceIsolator", "CAudioIO"],
+            dependencies: ["VoiceIsolator", "VoiceIsolatorCore", "CAudioIO"],
             path: "Tests/VoiceIsolatorTests"
         ),
     ]

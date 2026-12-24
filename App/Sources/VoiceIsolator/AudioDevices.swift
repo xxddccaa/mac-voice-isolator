@@ -187,6 +187,7 @@ final class VirtualMicUsageWatcher {
     private var reader: AudioObjectID?
     private var driverBusy = false
     private(set) var hasListener = false
+    var isDriverBusy: Bool { driverBusy }
 
     init(device: AudioDeviceID, onChange: @escaping () -> Void) {
         self.device = device

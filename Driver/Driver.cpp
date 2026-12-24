@@ -64,14 +64,19 @@ class LoopbackHandler : public aspl::ControlRequestHandler, public aspl::IOReque
 public:
     LoopbackHandler()
         : samples_(kRingFrames * kChannels, 0.0f)
-        , stamps_(kRingFrames, -1)
+        , stamps_(std::make_unique<std::atomic<SInt64>[]>(kRingFrames))
     {
+        for (UInt64 i = 0; i < kRingFrames; i++) {
+            stamps_[i].store(-1, std::memory_order_relaxed);
+        }
     }
 
     OSStatus OnStartIO() override
     {
         std::fill(samples_.begin(), samples_.end(), 0.0f);
-        std::fill(stamps_.begin(), stamps_.end(), -1);
+        for (UInt64 i = 0; i < kRingFrames; i++) {
+            stamps_[i].store(-1, std::memory_order_relaxed);
+        }
         return kAudioHardwareNoError;
     }
 
@@ -91,7 +96,7 @@ public:
             const UInt64 slot = static_cast<UInt64>(t) & (kRingFrames - 1);
             std::memcpy(&samples_[slot * kChannels], &src[i * kChannels],
                 sizeof(Float32) * kChannels);
-            stamps_[slot] = t;
+            stamps_[slot].store(t, std::memory_order_release);
         }
     }
 
@@ -110,7 +115,7 @@ public:
         for (UInt32 i = 0; i < frames; i++) {
             const SInt64 t = start + i;
             const UInt64 slot = static_cast<UInt64>(t) & (kRingFrames - 1);
-            if (stamps_[slot] == t) {
+            if (stamps_[slot].load(std::memory_order_acquire) == t) {
                 std::memcpy(&dst[i * kChannels], &samples_[slot * kChannels],
                     sizeof(Float32) * kChannels);
             } else {
@@ -121,7 +126,7 @@ public:
 
 private:
     std::vector<Float32> samples_;
-    std::vector<SInt64> stamps_;
+    std::unique_ptr<std::atomic<SInt64>[]> stamps_;
 };
 
 // Device that counts the apps (other than ours) that are running I/O on it.

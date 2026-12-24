@@ -2,6 +2,7 @@ import AudioToolbox
 import CAudioIO
 import CoreAudio
 import Foundation
+import VoiceIsolatorCore
 
 enum PipelineError: LocalizedError {
     case audioUnit(String, OSStatus)
@@ -10,9 +11,9 @@ enum PipelineError: LocalizedError {
 
     var errorDescription: String? {
         switch self {
-        case let .audioUnit(step, status): return "Audio error while \(step) (\(status))."
-        case .noVirtualMic: return "The Mac Voice Isolator driver is not installed."
-        case .noMicrophone: return "No microphone found."
+        case let .audioUnit(step, status): return "音频设备操作失败（\(step)，错误码 \(status)）。"
+        case .noVirtualMic: return "未安装虚拟麦克风驱动。"
+        case .noMicrophone: return "未找到可用麦克风。"
         }
     }
 }
@@ -49,7 +50,7 @@ final class AudioPipeline {
 
         do {
             let inRate = try makeInputUnit(device: input.id)
-            try check(AudioOutputUnitStart(inputUnit!), "starting the microphone")
+            try check(AudioOutputUnitStart(inputUnit!), "启动麦克风")
             if !localOnly { try makeOutputUnit(device: output.id) }
 
             let processor = Processor(io: io, inputRate: inRate, models: models, handsFree: handsFree)
@@ -76,19 +77,17 @@ final class AudioPipeline {
     func startOutput() throws {
         guard let outputUnit else { throw PipelineError.noVirtualMic }
         guard !outputStarted else { return }
-        try check(AudioOutputUnitStart(outputUnit), "starting the virtual mic")
+        try check(AudioOutputUnitStart(outputUnit), "启动虚拟麦克风")
         outputStarted = true
     }
 
     func closeDictationOutput() throws {
         guard deferredOutput, let outputUnit else { return }
         if outputStarted {
-            try check(AudioOutputUnitStop(outputUnit), "stopping the virtual mic")
+            try check(AudioOutputUnitStop(outputUnit), "停止虚拟麦克风")
             outputStarted = false
         }
-        vi_ring_clear(io.pointee.out_ring)
-        io.pointee.primed = false
-        _ = vi_io_take_output_peak(io)
+        vi_io_reset_output(io)
     }
 
     func stop() {
@@ -124,12 +123,13 @@ final class AudioPipeline {
         return (input, vi_io_take_output_peak(io))
     }
 
-    var underruns: UInt32 { io.pointee.underruns }
+    var underruns: UInt32 { vi_io_get_counters(io).underruns }
 
     /// Glitch counters for diagnostics: (underruns, input overflows, output
     /// discards, mic frames received at the device rate).
     var counters: (underruns: UInt32, overflows: UInt32, discards: UInt32, inputFrames: UInt64) {
-        (io.pointee.underruns, io.pointee.overflows, io.pointee.discards, io.pointee.input_frames)
+        let c = vi_io_get_counters(io)
+        return (c.underruns, c.overflows, c.discards, c.input_frames)
     }
 
     // MARK: - AUHAL setup
@@ -141,10 +141,10 @@ final class AudioPipeline {
             componentManufacturer: kAudioUnitManufacturer_Apple,
             componentFlags: 0, componentFlagsMask: 0)
         guard let comp = AudioComponentFindNext(nil, &desc) else {
-            throw PipelineError.audioUnit("finding the HAL unit", -1)
+            throw PipelineError.audioUnit("查找音频组件", -1)
         }
         var unit: AudioUnit?
-        try check(AudioComponentInstanceNew(comp, &unit), "creating an audio unit")
+        try check(AudioComponentInstanceNew(comp, &unit), "创建音频单元")
         return unit!
     }
 
@@ -156,33 +156,33 @@ final class AudioPipeline {
         var enable: UInt32 = 1
         var disable: UInt32 = 0
         try check(AudioUnitSetProperty(unit, kAudioOutputUnitProperty_EnableIO, kAudioUnitScope_Input, 1,
-                                       &enable, UInt32(MemoryLayout<UInt32>.size)), "enabling mic input")
+                                       &enable, UInt32(MemoryLayout<UInt32>.size)), "启用麦克风输入")
         try check(AudioUnitSetProperty(unit, kAudioOutputUnitProperty_EnableIO, kAudioUnitScope_Output, 0,
-                                       &disable, UInt32(MemoryLayout<UInt32>.size)), "disabling mic output")
+                                       &disable, UInt32(MemoryLayout<UInt32>.size)), "关闭麦克风输出")
 
         var dev = device
         try check(AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0,
-                                       &dev, UInt32(MemoryLayout<AudioDeviceID>.size)), "selecting the microphone")
+                                       &dev, UInt32(MemoryLayout<AudioDeviceID>.size)), "选择麦克风")
 
         // The HAL unit does not resample on the input side, so ask for the
         // device's own rate and convert later.
         var hw = AudioStreamBasicDescription()
         var size = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
         try check(AudioUnitGetProperty(unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 1,
-                                       &hw, &size), "reading the microphone format")
+                                       &hw, &size), "读取麦克风格式")
         let rate = hw.mSampleRate > 0 ? hw.mSampleRate : 48000
 
         var fmt = monoFloat(rate: rate, channels: 1)
         try check(AudioUnitSetProperty(unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Output, 1,
                                        &fmt, UInt32(MemoryLayout<AudioStreamBasicDescription>.size)),
-                  "setting the microphone format")
+                  "设置麦克风格式")
 
         var maxFrames: UInt32 = 8192
         AudioUnitSetProperty(unit, kAudioUnitProperty_MaximumFramesPerSlice, kAudioUnitScope_Global, 0,
                              &maxFrames, UInt32(MemoryLayout<UInt32>.size))
 
-        try check(vi_attach_input(io, unit), "attaching the microphone callback")
-        try check(AudioUnitInitialize(unit), "initializing the microphone")
+        try check(vi_attach_input(io, unit), "绑定麦克风回调")
+        try check(AudioUnitInitialize(unit), "初始化麦克风")
         return rate
     }
 
@@ -192,15 +192,15 @@ final class AudioPipeline {
 
         var dev = device
         try check(AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0,
-                                       &dev, UInt32(MemoryLayout<AudioDeviceID>.size)), "selecting the virtual mic")
+                                       &dev, UInt32(MemoryLayout<AudioDeviceID>.size)), "选择虚拟麦克风")
 
         var fmt = monoFloat(rate: Double(Processor.rate), channels: 2)
         try check(AudioUnitSetProperty(unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 0,
                                        &fmt, UInt32(MemoryLayout<AudioStreamBasicDescription>.size)),
-                  "setting the virtual mic format")
+                  "设置虚拟麦克风格式")
 
-        try check(vi_attach_output(io, unit), "attaching the virtual mic callback")
-        try check(AudioUnitInitialize(unit), "initializing the virtual mic")
+        try check(vi_attach_output(io, unit), "绑定虚拟麦克风回调")
+        try check(AudioUnitInitialize(unit), "初始化虚拟麦克风")
     }
 
     /// Non-interleaved 32-bit float.

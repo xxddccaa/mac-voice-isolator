@@ -1,6 +1,7 @@
 import AVFoundation
 import CSherpaOnnx
 import Foundation
+import VoiceIsolatorCore
 
 /// Thin Swift wrapper over sherpa-onnx's streaming speech denoiser.
 /// Not thread-safe: create and use each instance on one thread.
@@ -56,6 +57,19 @@ final class StreamingDenoiser {
         }
     }
 
+    /// Loads, enrolls, warms up and resets a VoxLock streaming isolator.
+    static func makeWarmedVoiceIsolator(enrollModel: URL, chunkModel: URL, sample: [Float],
+                                        sampleRate: Int, threads: Int,
+                                        warmupChunkSamples: Int) -> StreamingDenoiser? {
+        guard let model = voiceIsolator(enrollModel: enrollModel, chunkModel: chunkModel, threads: threads),
+              model.modelSampleRate == 16000,
+              model.setVoiceSample(sample, sampleRate: sampleRate) else { return nil }
+        let silence = [Float](repeating: 0, count: warmupChunkSamples)
+        for _ in 0..<4 { _ = model.process(silence, sampleRate: sampleRate) }
+        model.reset()
+        return model
+    }
+
     deinit {
         SherpaOnnxDestroyOnlineSpeechDenoiser(handle)
     }
@@ -89,7 +103,7 @@ final class StreamingDenoiser {
 
 final class NoiseStage {
     private let model: StreamingDenoiser
-    private let downsampler: StreamResampler?
+    private let decimator: Decimator3x?
     private let upsampler: StreamResampler?
     private var dryMix: DelayedDryMix
 
@@ -99,13 +113,12 @@ final class NoiseStage {
         guard let model = StreamingDenoiser.noiseSuppressor(model: models.noise, profile: profile),
               model.modelSampleRate == rate else { return nil }
         self.model = model
-        if rate != Processor.rate {
-            guard let down = StreamResampler(from: Double(Processor.rate), to: Double(rate)),
-                  let up = StreamResampler(from: Double(rate), to: Double(Processor.rate)) else { return nil }
-            downsampler = down
+        if rate == 16000 && Processor.rate == 48000 {
+            guard let up = StreamResampler(from: Double(rate), to: Double(Processor.rate)) else { return nil }
+            decimator = Decimator3x()
             upsampler = up
         } else {
-            downsampler = nil
+            decimator = nil
             upsampler = nil
         }
         let delay = profile == .lite ? 0 : StreamingDenoiser.noiseModelDelaySamples
@@ -113,7 +126,7 @@ final class NoiseStage {
     }
 
     func process(_ samples: [Float]) -> [Float] {
-        let input = downsampler?.process(samples) ?? samples
+        let input = decimator?.process(samples) ?? samples
         guard !input.isEmpty else { return [] }
         dryMix.push(input)
         let mixed = dryMix.mix(model.process(input, sampleRate: model.modelSampleRate))
@@ -122,7 +135,7 @@ final class NoiseStage {
 
     func reset() {
         model.reset()
-        downsampler?.reset()
+        decimator?.reset()
         upsampler?.reset()
         dryMix.reset()
     }
@@ -213,14 +226,17 @@ struct DelayedDryMix {
     }
 }
 
-/// Streaming mono sample-rate converter that keeps its filter state between
-/// calls, so consecutive chunks join without clicks.
+/// Streaming mono sample-rate converter that keeps its filter state and reuses
+/// its internal PCM buffers across calls, so consecutive chunks join without
+/// clicks or per-chunk Objective-C allocations.
 final class StreamResampler {
     let inputRate: Double
     let outputRate: Double
     private let converter: AVAudioConverter
     private let inFormat: AVAudioFormat
     private let outFormat: AVAudioFormat
+    private var inBuffer: AVAudioPCMBuffer?
+    private var outBuffer: AVAudioPCMBuffer?
 
     init?(from inputRate: Double, to outputRate: Double) {
         guard
@@ -237,16 +253,29 @@ final class StreamResampler {
     }
 
     func process(_ samples: [Float]) -> [Float] {
-        guard !samples.isEmpty,
-              let inBuf = AVAudioPCMBuffer(pcmFormat: inFormat, frameCapacity: AVAudioFrameCount(samples.count))
-        else { return [] }
-        inBuf.frameLength = AVAudioFrameCount(samples.count)
-        samples.withUnsafeBufferPointer { src in
-            inBuf.floatChannelData![0].update(from: src.baseAddress!, count: samples.count)
+        guard !samples.isEmpty else { return [] }
+        return samples.withUnsafeBufferPointer { buf in
+            guard let base = buf.baseAddress else { return [] }
+            return process(base, count: buf.count)
         }
+    }
 
-        let capacity = AVAudioFrameCount(Double(samples.count) * outputRate / inputRate) + 64
-        guard let outBuf = AVAudioPCMBuffer(pcmFormat: outFormat, frameCapacity: capacity) else { return [] }
+    func process(_ samples: UnsafePointer<Float>, count: Int) -> [Float] {
+        guard count > 0 else { return [] }
+        let inFrames = AVAudioFrameCount(count)
+        if inBuffer == nil || inBuffer!.frameCapacity < inFrames {
+            inBuffer = AVAudioPCMBuffer(pcmFormat: inFormat, frameCapacity: max(inFrames, 4096))
+        }
+        guard let inBuf = inBuffer else { return [] }
+        inBuf.frameLength = inFrames
+        inBuf.floatChannelData![0].update(from: samples, count: count)
+
+        let outFrames = AVAudioFrameCount(Double(count) * outputRate / inputRate) + 64
+        if outBuffer == nil || outBuffer!.frameCapacity < outFrames {
+            outBuffer = AVAudioPCMBuffer(pcmFormat: outFormat, frameCapacity: max(outFrames, 4096))
+        }
+        guard let outBuf = outBuffer else { return [] }
+        outBuf.frameLength = 0
 
         var supplied = false
         var error: NSError?

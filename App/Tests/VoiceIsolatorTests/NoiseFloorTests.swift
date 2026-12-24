@@ -1,3 +1,4 @@
+import VoiceIsolatorCore
 import XCTest
 @testable import VoiceIsolator
 

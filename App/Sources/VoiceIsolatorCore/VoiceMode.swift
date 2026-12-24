@@ -1,9 +1,9 @@
 import Foundation
 
-enum VoiceMode: String, CaseIterable {
+public enum VoiceMode: String, CaseIterable {
     case noise, isolation, verification, verified
 
-    init(extract: Bool, verify: Bool) {
+    public init(extract: Bool, verify: Bool) {
         switch (extract, verify) {
         case (false, false): self = .noise
         case (true, false): self = .isolation
@@ -12,34 +12,34 @@ enum VoiceMode: String, CaseIterable {
         }
     }
 
-    init(defaults: UserDefaults) {
+    public init(defaults: UserDefaults) {
         let legacyNoiseOnly = defaults.object(forKey: "onlyMyVoice") as? Bool == false
         self = defaults.string(forKey: "voiceMode").flatMap(Self.init(rawValue:)) ?? (legacyNoiseOnly ? .noise : .verified)
     }
 
-    var extracts: Bool { self == .isolation || self == .verified }
-    var verifies: Bool { self == .verification || self == .verified }
-    var needsSample: Bool { self != .noise }
+    public var extracts: Bool { self == .isolation || self == .verified }
+    public var verifies: Bool { self == .verification || self == .verified }
+    public var needsSample: Bool { self != .noise }
 }
 
-enum ModelProfile: String, CaseIterable {
+public enum ModelProfile: String, CaseIterable {
     case standard, lite
 }
 
-struct ModelSelection: Hashable {
-    var noise: ModelProfile
-    var extraction: ModelProfile
-    var verification: ModelProfile
+public struct ModelSelection: Hashable {
+    public var noise: ModelProfile
+    public var extraction: ModelProfile
+    public var verification: ModelProfile
 
-    var uniform: ModelProfile? { noise == extraction && extraction == verification ? noise : nil }
+    public var uniform: ModelProfile? { noise == extraction && extraction == verification ? noise : nil }
 
-    init(_ profile: ModelProfile) {
+    public init(_ profile: ModelProfile) {
         noise = profile
         extraction = profile
         verification = profile
     }
 
-    init(defaults: UserDefaults, liteAvailable: Bool) {
+    public init(defaults: UserDefaults, liteAvailable: Bool) {
         let previous = defaults.string(forKey: "modelProfile").flatMap(ModelProfile.init(rawValue:)) ?? .standard
         self.init(liteAvailable ? previous : .standard)
         guard liteAvailable, let saved = defaults.dictionary(forKey: "stageModels") as? [String: String],
@@ -51,7 +51,7 @@ struct ModelSelection: Hashable {
         self.verification = verification
     }
 
-    func save(to defaults: UserDefaults) {
+    public func save(to defaults: UserDefaults) {
         if let uniform {
             defaults.set(uniform.rawValue, forKey: "modelProfile")
             defaults.removeObject(forKey: "stageModels")

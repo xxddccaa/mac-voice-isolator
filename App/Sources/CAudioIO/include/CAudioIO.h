@@ -47,6 +47,13 @@ void vi_ring_clear(vi_ring *ring);
 // ---------------------------------------------------------------------------
 // Shared state for the two CoreAudio callbacks.
 
+typedef struct vi_io_counters {
+    uint32_t underruns;
+    uint32_t overflows;
+    uint32_t discards;
+    uint64_t input_frames;
+} vi_io_counters;
+
 typedef struct vi_io {
     vi_ring *in_ring;   // mic samples at the mic's sample rate
     vi_ring *out_ring;  // processed samples at 48 kHz
@@ -55,16 +62,16 @@ typedef struct vi_io {
     float *scratch;     // render buffer for the mic callback
     uint32_t scratch_frames;
 
-    void *wakeup;       // dispatch_semaphore_t signalled after each mic block (owned)
+    void *wakeup;          // dispatch_semaphore_t signalled when the reader sleeps (owned)
+    uint32_t input_waiting; // 1 while vi_io_wait is sleeping (accessed atomically)
 
-    // Output pacing, in samples at 48 kHz. Written by Swift, read by the
-    // output callback.
+    // Output pacing, in samples at 48 kHz. Updated via vi_io_set_pacing and
+    // read atomically by the output callback.
     uint32_t prime_samples;    // wait for this much audio before playing
     uint32_t max_samples;      // drop audio above this to cap latency
     uint32_t target_samples;   // trim down to this when above max
 
-    // Stats written by the callbacks, read by the UI. Plain 32-bit stores
-    // are atomic on arm64; values are only used for display.
+    // Stats written atomically by the callbacks and read via vi_io_get_counters.
     float input_peak;
     float output_peak;
     uint32_t underruns;
@@ -79,6 +86,16 @@ void vi_io_destroy(vi_io *io);
 
 /// Clears both rings and stats. Call only while both units are stopped.
 void vi_io_reset(vi_io *io);
+
+/// Clears the output ring, primed flag and output peak. Call only while the
+/// output unit is stopped.
+void vi_io_reset_output(vi_io *io);
+
+/// Atomically updates output pacing parameters (in 48 kHz samples).
+void vi_io_set_pacing(vi_io *io, uint32_t prime_samples, uint32_t target_samples, uint32_t max_samples);
+
+/// Atomically snapshots diagnostic glitch and frame counters.
+vi_io_counters vi_io_get_counters(const vi_io *io);
 
 /// Blocks the processing thread until the mic delivered audio or the timeout
 /// passed. Returns true if woken by audio.

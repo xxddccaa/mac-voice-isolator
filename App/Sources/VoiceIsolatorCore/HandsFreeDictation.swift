@@ -1,24 +1,26 @@
 import Foundation
 
-struct HandsFreeSession {
-    enum Interruption: String { case lock, displaySleep, systemSleep, inactiveSession }
+public struct HandsFreeSession {
+    public enum Interruption: String { case lock, displaySleep, systemSleep, inactiveSession }
 
-    var enabled = false
+    public var enabled = false
     private var interruptions = Set<Interruption>()
-    var isSuspended: Bool { !interruptions.isEmpty }
-    var canListen: Bool { enabled && !isSuspended }
+    public var isSuspended: Bool { !interruptions.isEmpty }
+    public var canListen: Bool { enabled && !isSuspended }
 
-    mutating func setInterrupted(_ reason: Interruption, active: Bool) -> Bool {
+    public init() {}
+
+    public mutating func setInterrupted(_ reason: Interruption, active: Bool) -> Bool {
         let wasListening = canListen
         if active { interruptions.insert(reason) } else { interruptions.remove(reason) }
         return wasListening != canListen
     }
 }
 
-enum WeTypeHandoff {
+public enum WeTypeHandoff {
     case clear, pending, connected
 
-    mutating func observe(weTypeReading: Bool, manualKeyDown: Bool) {
+    public mutating func observe(weTypeReading: Bool, manualKeyDown: Bool) {
         switch self {
         case .pending where weTypeReading:
             self = manualKeyDown ? .clear : .connected
@@ -30,37 +32,40 @@ enum WeTypeHandoff {
     }
 }
 
-struct HandsFreeDictation {
-    enum Listener { case none, weType, other }
-    enum Action { case none, press, open, finish, timeout }
+public struct HandsFreeDictation {
+    public enum Listener { case none, weType, other }
+    public enum Action { case none, press, open, finish, timeout }
     private enum Phase { case idle, connecting, speaking, manual, closing, cooldown, recovering }
 
     private var phase = Phase.idle
     private var pressedAt: TimeInterval = 0
     private var releasedAt: TimeInterval = 0
     private var lastSpeech: TimeInterval = 0
-    var isWaiting: Bool { phase == .idle || phase == .cooldown || phase == .closing || isRecovering }
-    var isRecovering: Bool { phase == .recovering }
-    var isAutomatic: Bool { phase == .connecting || phase == .speaking }
-    var isSending: Bool { phase == .speaking || phase == .manual }
 
-    func shouldTrimPreRoll(speech: Bool) -> Bool {
+    public init() {}
+
+    public var isWaiting: Bool { phase == .idle || phase == .cooldown || phase == .closing || isRecovering }
+    public var isRecovering: Bool { phase == .recovering }
+    public var isAutomatic: Bool { phase == .connecting || phase == .speaking }
+    public var isSending: Bool { phase == .speaking || phase == .manual }
+
+    public func shouldTrimPreRoll(speech: Bool) -> Bool {
         isWaiting && !(phase == .closing && speech)
     }
 
-    mutating func cancel(now: TimeInterval) {
+    public mutating func cancel(now: TimeInterval) {
         phase = .cooldown
         releasedAt = now
         lastSpeech = now
     }
 
-    mutating func recover(now: TimeInterval) {
+    public mutating func recover(now: TimeInterval) {
         phase = .recovering
         lastSpeech = now
     }
 
-    mutating func update(now: TimeInterval, listener: Listener, speech: Bool, output: Float,
-                         focused: Bool, silence: TimeInterval, manualKeyDown: Bool = false) -> Action {
+    public mutating func update(now: TimeInterval, listener: Listener, speech: Bool, output: Float,
+                                focused: Bool, silence: TimeInterval, manualKeyDown: Bool = false) -> Action {
         if phase == .closing && listener == .none { phase = .idle }
         if (phase == .connecting && now - pressedAt >= 1.5) ||
             ((phase == .closing || phase == .cooldown) && listener == .weType && now - releasedAt >= 1.5) {

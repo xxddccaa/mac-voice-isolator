@@ -1,5 +1,6 @@
 import AVFoundation
 import CAudioIO
+import VoiceIsolatorCore
 import XCTest
 @testable import VoiceIsolator
 

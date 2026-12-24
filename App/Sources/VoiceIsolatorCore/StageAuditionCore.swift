@@ -1,21 +1,32 @@
 import Foundation
 
-struct StageAuditionSettings: Equatable {
-    var noiseReduction: NoiseReductionMode
-    var mode: VoiceMode
-    var modelSelection: ModelSelection
-    var threshold: Double
-    var gateMode: VoiceGateMode
-    var chunkMs: Int
-    var outputGainDB: Double
+public struct StageAuditionSettings: Equatable {
+    public var noiseReduction: NoiseReductionMode
+    public var mode: VoiceMode
+    public var modelSelection: ModelSelection
+    public var threshold: Double
+    public var gateMode: VoiceGateMode
+    public var chunkMs: Int
+    public var outputGainDB: Double
+
+    public init(noiseReduction: NoiseReductionMode, mode: VoiceMode, modelSelection: ModelSelection,
+                threshold: Double, gateMode: VoiceGateMode, chunkMs: Int, outputGainDB: Double) {
+        self.noiseReduction = noiseReduction
+        self.mode = mode
+        self.modelSelection = modelSelection
+        self.threshold = threshold
+        self.gateMode = gateMode
+        self.chunkMs = chunkMs
+        self.outputGainDB = outputGainDB
+    }
 }
 
-enum StageKind: String, CaseIterable, Identifiable {
+public enum StageKind: String, CaseIterable, Identifiable {
     case raw, noise, extraction, final
 
-    var id: String { rawValue }
+    public var id: String { rawValue }
 
-    var stepNumber: Int {
+    public var stepNumber: Int {
         switch self {
         case .raw: return 0
         case .noise: return 1
@@ -24,7 +35,7 @@ enum StageKind: String, CaseIterable, Identifiable {
         }
     }
 
-    var title: String {
+    public var title: String {
         switch self {
         case .raw: return "原始麦克风"
         case .noise: return "第 1 层 · 软件降噪后"
@@ -34,14 +45,14 @@ enum StageKind: String, CaseIterable, Identifiable {
     }
 }
 
-struct SpeakerHop: Identifiable, Equatable {
-    let id: Int
-    let timeSec: Double
-    let score: Float?
-    let isOpen: Bool
-    let held: Bool
+public struct SpeakerHop: Identifiable, Equatable {
+    public let id: Int
+    public let timeSec: Double
+    public let score: Float?
+    public let isOpen: Bool
+    public let held: Bool
 
-    init(id: Int, timeSec: Double, score: Float?, isOpen: Bool, held: Bool = false) {
+    public init(id: Int, timeSec: Double, score: Float?, isOpen: Bool, held: Bool = false) {
         self.id = id
         self.timeSec = timeSec
         self.score = score
@@ -50,78 +61,55 @@ struct SpeakerHop: Identifiable, Equatable {
     }
 }
 
-struct StageLevels: Equatable {
-    let rmsDB: Float
-    let peakDB: Float
+public struct SpeakerHopSummary: Equatable {
+    public let totalHops: Int
+    public let openHops: Int
+    public let heldHops: Int
+    public let scoredHops: Int
+    public let minScore: Float?
+    public let medianScore: Float?
+    public let maxScore: Float?
+
+    public init(totalHops: Int, openHops: Int, heldHops: Int, scoredHops: Int,
+                minScore: Float?, medianScore: Float?, maxScore: Float?) {
+        self.totalHops = totalHops
+        self.openHops = openHops
+        self.heldHops = heldHops
+        self.scoredHops = scoredHops
+        self.minScore = minScore
+        self.medianScore = medianScore
+        self.maxScore = maxScore
+    }
 }
 
-struct SpeakerHopSummary: Equatable {
-    let totalHops: Int
-    let openHops: Int
-    let heldHops: Int
-    let scoredHops: Int
-    let minScore: Float?
-    let medianScore: Float?
-    let maxScore: Float?
-}
-
-enum StageAuditionPipeline {
-    static func levels(of samples: [Float]) -> StageLevels {
-        guard !samples.isEmpty else { return StageLevels(rmsDB: -120, peakDB: -120) }
-        var sumSquares: Double = 0
-        var peak: Float = 0
-        for sample in samples where sample.isFinite {
-            let value = abs(sample)
-            if value > peak { peak = value }
-            sumSquares += Double(sample) * Double(sample)
-        }
-        let rms = Float(sqrt(sumSquares / Double(samples.count)))
-        return StageLevels(rmsDB: decibels(rms), peakDB: decibels(peak))
+public enum StageAuditionPipeline {
+    public static func levels(of samples: [Float]) -> StageLevels {
+        AudioDSP.levels(of: samples)
     }
 
-    static func decibels(_ linear: Float) -> Float {
-        guard linear.isFinite, linear > 1e-6 else { return -120 }
-        return max(-120, 20 * log10(linear))
+    public static func decibels(_ linear: Float) -> Float {
+        AudioDSP.decibels(linear)
     }
 
-    static func sanitizeAndClamp(_ samples: [Float]) -> [Float] {
-        samples.map { value in
-            value.isFinite ? min(1, max(-1, value)) : 0
-        }
+    public static func sanitizeAndClamp(_ samples: [Float]) -> [Float] {
+        AudioDSP.sanitizeAndClamp(samples)
     }
 
-    static func softLimit(_ sample: Float) -> Float {
-        guard sample.isFinite else { return 0 }
-        let knee: Float = 0.85
-        let ceiling: Float = 0.99
-        let magnitude = abs(sample)
-        guard magnitude > knee else { return sample }
-        let excess = (magnitude - knee) / (ceiling - knee)
-        let limited = knee + (ceiling - knee) * tanhf(excess)
-        return sample < 0 ? -limited : limited
+    public static func softLimit(_ sample: Float) -> Float {
+        AudioDSP.softLimit(sample)
     }
 
-    static func applyGain(_ samples: [Float], gainDB: Float) -> [Float] {
-        let gain: Float = gainDB != 0 ? powf(10, gainDB / 20) : 1
-        return samples.map { value in
-            guard value.isFinite else { return 0 }
-            return softLimit(value * gain)
-        }
+    public static func applyGain(_ samples: [Float], gainDB: Float) -> [Float] {
+        AudioDSP.applyGain(samples, gainDB: gainDB)
     }
 
-    static func preLimiterPeakDB(_ samples: [Float], gainDB: Float) -> Float {
-        let gain: Float = gainDB != 0 ? powf(10, gainDB / 20) : 1
-        var peak: Float = 0
-        for sample in samples where sample.isFinite {
-            let scaled = abs(sample * gain)
-            if scaled > peak { peak = scaled }
-        }
-        return decibels(peak)
+    public static func preLimiterPeakDB(_ samples: [Float], gainDB: Float) -> Float {
+        AudioDSP.preLimiterPeakDB(samples, gainDB: gainDB)
     }
 
     /// Removes causal streaming lookahead zeros and clamps/pads to `expectedCount`
     /// so every stage stays time-aligned for mid-sentence A/B switching.
-    static func alignOutput(_ samples: [Float], expectedCount: Int, leadingDelay: Int) -> [Float] {
+    public static func alignOutput(_ samples: [Float], expectedCount: Int, leadingDelay: Int) -> [Float] {
         guard expectedCount > 0 else { return [] }
         let start = min(max(0, leadingDelay), samples.count)
         let available = max(0, samples.count - start)
@@ -135,7 +123,7 @@ enum StageAuditionPipeline {
         return aligned
     }
 
-    static func summarizeHops(_ hops: [SpeakerHop]) -> SpeakerHopSummary {
+    public static func summarizeHops(_ hops: [SpeakerHop]) -> SpeakerHopSummary {
         let openHops = hops.filter(\.isOpen).count
         let heldHops = hops.filter { $0.isOpen && $0.held }.count
         let scores = hops.compactMap(\.score).filter(\.isFinite).sorted()
@@ -157,55 +145,66 @@ enum StageAuditionPipeline {
             maxScore: scores.last)
     }
 
-    static func formatDB(_ value: Float) -> String {
-        value <= -99 ? "-∞ dBFS" : String(format: "%.1f dBFS", value)
+    public static func formatDB(_ value: Float) -> String {
+        AudioDSP.formatDB(value)
     }
 }
 
-struct AuditionClipMeta: Codable, Identifiable, Equatable {
-    let id: UUID
-    let name: String
-    let createdAt: Date
-    let sampleRate: Int
-    let frameCount: Int
-    let microphoneModeRaw: Int
-    let deviceName: String
+public struct AuditionClipMeta: Codable, Identifiable, Equatable {
+    public let id: UUID
+    public let name: String
+    public let createdAt: Date
+    public let sampleRate: Int
+    public let frameCount: Int
+    public let microphoneModeRaw: Int
+    public let deviceName: String
 
-    var durationSec: Double {
+    public var durationSec: Double {
         Double(frameCount) / Double(max(1, sampleRate))
+    }
+
+    public init(id: UUID, name: String, createdAt: Date, sampleRate: Int,
+                frameCount: Int, microphoneModeRaw: Int, deviceName: String) {
+        self.id = id
+        self.name = name
+        self.createdAt = createdAt
+        self.sampleRate = sampleRate
+        self.frameCount = frameCount
+        self.microphoneModeRaw = microphoneModeRaw
+        self.deviceName = deviceName
     }
 }
 
 /// Stores audition recordings locally outside the Git repository with private
 /// file permissions (`0700` directory, `0600` files) for repeatable offline tuning.
-final class StageAuditionStore {
-    static var defaultDirectory: URL {
+public final class StageAuditionStore {
+    public static var defaultDirectory: URL {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("VoiceIsolator", isDirectory: true)
             .appendingPathComponent("audition", isDirectory: true)
     }
 
-    let directory: URL
+    public let directory: URL
     private let fm = FileManager.default
     private var indexURL: URL { directory.appendingPathComponent("index.json") }
 
-    init(directory: URL = StageAuditionStore.defaultDirectory) {
+    public init(directory: URL = StageAuditionStore.defaultDirectory) {
         self.directory = directory
     }
 
-    func fileURL(for id: UUID) -> URL {
+    public func fileURL(for id: UUID) -> URL {
         directory.appendingPathComponent("\(id.uuidString).f32")
     }
 
-    func ensureDirectory() throws {
+    public func ensureDirectory() throws {
         let parent = directory.deletingLastPathComponent()
         try fm.createDirectory(at: parent, withIntermediateDirectories: true)
         try fm.createDirectory(at: directory, withIntermediateDirectories: true)
         try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: parent.path)
-        try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+        try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
     }
 
-    func list() -> [AuditionClipMeta] {
+    public func list() -> [AuditionClipMeta] {
         guard let data = try? Data(contentsOf: indexURL),
               let decoded = try? JSONDecoder().decode([AuditionClipMeta].self, from: data) else {
             return []
@@ -216,8 +215,8 @@ final class StageAuditionStore {
     }
 
     @discardableResult
-    func save(samples: [Float], sampleRate: Int = 48000, microphoneModeRaw: Int,
-              deviceName: String, name: String? = nil, createdAt: Date = Date()) throws -> AuditionClipMeta {
+    public func save(samples: [Float], sampleRate: Int = 48000, microphoneModeRaw: Int,
+                     deviceName: String, name: String? = nil, createdAt: Date = Date()) throws -> AuditionClipMeta {
         try ensureDirectory()
         let id = UUID()
         let displayName = name ?? Self.defaultName(for: createdAt)
@@ -240,7 +239,7 @@ final class StageAuditionStore {
         return meta
     }
 
-    func loadSamples(id: UUID) throws -> [Float] {
+    public func loadSamples(id: UUID) throws -> [Float] {
         let data = try Data(contentsOf: fileURL(for: id))
         let count = data.count / MemoryLayout<Float>.size
         var samples = [Float](repeating: 0, count: count)
@@ -248,7 +247,7 @@ final class StageAuditionStore {
         return samples
     }
 
-    func delete(id: UUID) throws {
+    public func delete(id: UUID) throws {
         let url = fileURL(for: id)
         if fm.fileExists(atPath: url.path) {
             try fm.removeItem(at: url)

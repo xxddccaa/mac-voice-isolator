@@ -15,12 +15,12 @@ This unofficial fork adds local speaker verification and optional hands-free WeT
 
 ### 下载发行版
 
-从 [v1.3.0](https://github.com/xxddccaa/mac-voice-isolator/releases/tag/v1.3.0) 下载 `MacVoiceIsolator-1.3.0-macOS-arm64.zip` 和同名的 `.zip.sha256` 到同一目录。这个 ZIP 已包含应用、驱动、标准和轻量模型，不需要编译。不要下载 GitHub 自动生成的 `Source code` 来安装。
+从 [v1.4.0](https://github.com/xxddccaa/mac-voice-isolator/releases/tag/v1.4.0) 下载 `MacVoiceIsolator-1.4.0-macOS-arm64.zip` 和同名的 `.zip.sha256` 到同一目录。这个 ZIP 已包含应用、驱动、标准和轻量模型，不需要编译。不要下载 GitHub 自动生成的 `Source code` 来安装。
 
 在下载目录执行以下命令。校验失败请停止。安装脚本会验证应用和驱动的本地签名，并移除这两个包的下载隔离标记；仅在信任来源并检查过脚本后运行。
 
 ```bash
-pkg=MacVoiceIsolator-1.3.0-macOS-arm64
+pkg=MacVoiceIsolator-1.4.0-macOS-arm64
 shasum -a 256 -c "$pkg.zip.sha256" &&
   ditto -x -k "$pkg.zip" . &&
   cd "$pkg" &&
@@ -114,7 +114,7 @@ shasum -a 256 -c mac-voice-isolator-deps-76127e1-macos-arm64.tar.gz.sha256 &&
 
 关闭应用的总开关会让虚拟麦克风**静音**，不会直通原声。
 
-免按键模式在合适的输入框中会持续使用麦克风。连续安静约 1.6 秒后暂停人声提取和声纹核验，保留音量检测和已开启的降噪。这个省电计时与「停顿多久结束」相互独立。噪声或其他人说话可能让模型保持工作。使用电池或不需要时可关掉免按键。普通模式按虚拟麦克风的使用情况启停，录入和本机试音除外。
+免按键模式在合适的输入框中会持续使用麦克风。连续安静约 1.6 秒后暂停软件降噪、人声提取和声纹核验，仅保留轻量音量检测；有声音时自动唤醒并预热模型。这个省电计时与「停顿多久结束」相互独立。噪声或其他人说话可能让模型保持工作。使用电池或不需要时可关掉免按键。普通模式在待机和锁屏期间停止轮询计时器，按虚拟麦克风的使用情况启停，录入和本机试音除外。
 
 ## 隐私及限制
 

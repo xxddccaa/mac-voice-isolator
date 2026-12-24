@@ -14,9 +14,9 @@ trap 'rm -rf "$work"' EXIT
 bin="$(cd App && swift build -c release --arch arm64 --show-bin-path)"
 runner=Tests/profile_benchmark.swift
 if [[ ${1:-} == --office ]]; then runner=Tests/noise_comparison.swift; fi
-swiftc -O -I "$bin/CAudioIO.build" -I "$bin/CSherpaOnnx.build" \
-  App/Sources/VoiceIsolator/{VoiceMode,VoiceGate,Denoisers,SpeakerVerifier,Processor}.swift \
-  "$runner" "$bin/CAudioIO.build/CAudioIO.c.o" \
+swiftc -O -I "$bin/CAudioIO.build" -I "$bin/CSherpaOnnx.build" -I "$bin/Modules" \
+  App/Sources/VoiceIsolator/{ModelFiles,VoiceEngineCache,Denoisers,SpeakerVerifier,Processor}.swift \
+  "$runner" "$bin/CAudioIO.build/CAudioIO.c.o" "$bin/VoiceIsolatorCore.build"/*.o \
   App/Vendor/sherpa-onnx/lib/*.a -lc++ -framework AudioToolbox -framework AVFoundation \
   -framework CoreAudio -o "$work/benchmark"
 

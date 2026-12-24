@@ -171,10 +171,35 @@ void vi_io_destroy(vi_io *io)
 
 bool vi_io_wait(vi_io *io, uint32_t timeout_ms)
 {
+    if (vi_ring_available(io->in_ring) > 0) {
+        return true;
+    }
 #ifdef __APPLE__
     if (io->wakeup) {
-        dispatch_time_t t = dispatch_time(DISPATCH_TIME_NOW, (int64_t)timeout_ms * 1000000LL);
-        return dispatch_semaphore_wait((dispatch_semaphore_t)io->wakeup, t) == 0;
+        // Store-load barrier paired with vi_input_render prevents missed wakeups
+        // while avoiding semaphore signals when the reader is already active.
+        dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, (int64_t)timeout_ms * 1000000LL);
+        for (int attempt = 0; attempt < 2; attempt++) {
+            __atomic_store_n(&io->input_waiting, 1, __ATOMIC_RELAXED);
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
+            if (vi_ring_available(io->in_ring) > 0) {
+                if (__atomic_exchange_n(&io->input_waiting, 0, __ATOMIC_ACQ_REL) == 0) {
+                    // Producer claimed the wakeup; drain if already posted.
+                    dispatch_semaphore_wait((dispatch_semaphore_t)io->wakeup, DISPATCH_TIME_NOW);
+                }
+                return true;
+            }
+            bool woke = dispatch_semaphore_wait((dispatch_semaphore_t)io->wakeup, deadline) == 0;
+            __atomic_store_n(&io->input_waiting, 0, __ATOMIC_RELAXED);
+            if (vi_ring_available(io->in_ring) > 0) {
+                return true;
+            }
+            if (!woke) {
+                return false;
+            }
+            // Consumed a leftover token with no samples yet: wait until the original deadline.
+        }
+        return vi_ring_available(io->in_ring) > 0;
     }
 #endif
     (void)io;
@@ -186,13 +211,53 @@ void vi_io_reset(vi_io *io)
 {
     vi_ring_clear(io->in_ring);
     vi_ring_clear(io->out_ring);
-    io->input_peak = 0;
-    io->output_peak = 0;
-    io->underruns = 0;
-    io->overflows = 0;
-    io->discards = 0;
-    io->input_frames = 0;
+    __atomic_store_n(&io->input_waiting, 0, __ATOMIC_RELAXED);
+#ifdef __APPLE__
+    if (io->wakeup) {
+        while (dispatch_semaphore_wait((dispatch_semaphore_t)io->wakeup, DISPATCH_TIME_NOW) == 0) {
+        }
+    }
+#endif
+    uint32_t zero = 0;
+    __atomic_store_n((uint32_t *)&io->input_peak, zero, __ATOMIC_RELAXED);
+    __atomic_store_n((uint32_t *)&io->output_peak, zero, __ATOMIC_RELAXED);
+    __atomic_store_n(&io->underruns, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&io->overflows, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&io->discards, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&io->input_frames, 0, __ATOMIC_RELAXED);
     io->primed = false;
+}
+
+void vi_io_reset_output(vi_io *io)
+{
+    vi_ring_clear(io->out_ring);
+    io->primed = false;
+    uint32_t zero = 0;
+    __atomic_store_n((uint32_t *)&io->output_peak, zero, __ATOMIC_RELAXED);
+}
+
+void vi_io_set_pacing(vi_io *io, uint32_t prime_samples, uint32_t target_samples, uint32_t max_samples)
+{
+    const uint32_t prev_max = __atomic_load_n(&io->max_samples, __ATOMIC_RELAXED);
+    if (max_samples >= prev_max) {
+        __atomic_store_n(&io->max_samples, max_samples, __ATOMIC_RELEASE);
+        __atomic_store_n(&io->target_samples, target_samples, __ATOMIC_RELEASE);
+        __atomic_store_n(&io->prime_samples, prime_samples, __ATOMIC_RELEASE);
+    } else {
+        __atomic_store_n(&io->prime_samples, prime_samples, __ATOMIC_RELEASE);
+        __atomic_store_n(&io->target_samples, target_samples, __ATOMIC_RELEASE);
+        __atomic_store_n(&io->max_samples, max_samples, __ATOMIC_RELEASE);
+    }
+}
+
+vi_io_counters vi_io_get_counters(const vi_io *io)
+{
+    vi_io_counters c;
+    c.underruns = __atomic_load_n(&io->underruns, __ATOMIC_RELAXED);
+    c.overflows = __atomic_load_n(&io->overflows, __ATOMIC_RELAXED);
+    c.discards = __atomic_load_n(&io->discards, __ATOMIC_RELAXED);
+    c.input_frames = __atomic_load_n(&io->input_frames, __ATOMIC_RELAXED);
+    return c;
 }
 
 static float take_peak(float *p)
@@ -240,11 +305,11 @@ static float block_peak(const float *x, size_t n)
 size_t vi_io_pull_output(vi_io *io, float *dst, size_t frames)
 {
     size_t avail = vi_ring_available(io->out_ring);
-    // Swift changes the pacing while this runs: read each field exactly once,
-    // so the check and the arithmetic below use the same values.
-    const size_t max_samples = __atomic_load_n(&io->max_samples, __ATOMIC_RELAXED);
-    const size_t target = __atomic_load_n(&io->target_samples, __ATOMIC_RELAXED);
-    const size_t prime = __atomic_load_n(&io->prime_samples, __ATOMIC_RELAXED);
+    // Swift changes the pacing while this runs: read each field atomically once,
+    // so the check and the arithmetic below use consistent values.
+    const size_t prime = __atomic_load_n(&io->prime_samples, __ATOMIC_ACQUIRE);
+    const size_t target = __atomic_load_n(&io->target_samples, __ATOMIC_ACQUIRE);
+    const size_t max_samples = __atomic_load_n(&io->max_samples, __ATOMIC_ACQUIRE);
 
     // Keep latency bounded when the mic clock runs a bit faster than ours.
     if (avail > max_samples && avail > target) {
@@ -309,7 +374,11 @@ static OSStatus vi_input_render(void *inRefCon,
     }
 
     if (io->wakeup) {
-        dispatch_semaphore_signal((dispatch_semaphore_t)io->wakeup);
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        if (__atomic_load_n(&io->input_waiting, __ATOMIC_RELAXED) != 0 &&
+            __atomic_exchange_n(&io->input_waiting, 0, __ATOMIC_ACQ_REL) != 0) {
+            dispatch_semaphore_signal((dispatch_semaphore_t)io->wakeup);
+        }
     }
     return noErr;
 }

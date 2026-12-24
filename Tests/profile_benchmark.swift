@@ -1,6 +1,7 @@
 import AVFoundation
 import CAudioIO
 import Foundation
+import VoiceIsolatorCore
 
 @main
 struct ProfileBenchmark {

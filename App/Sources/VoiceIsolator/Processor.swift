@@ -1,68 +1,7 @@
 import CAudioIO
 import Darwin
 import Foundation
-
-/// What the processing threads should do. Copied under a lock by each thread.
-struct ProcessingOptions: Equatable {
-    var enabled = true          // false = plain pass-through
-    var removeNoise = true
-    var extractVoice = false
-    var chunkMs = 40
-    var outputGainDB: Float = 0
-    var verifySpeaker = false
-    var verificationThreshold: Float = 0.35
-    var verificationGateMode: VoiceGateMode = .smooth
-
-    var voiceMode: VoiceMode { VoiceMode(extract: extractVoice, verify: verifySpeaker) }
-}
-
-/// Model files shipped inside the app bundle.
-struct ModelFiles {
-    let selection: ModelSelection
-    let noise: URL
-    let voxEnroll: URL
-    let voxChunk: URL
-    let speaker: URL
-
-    static func inBundle(profile: ModelProfile = .standard) -> ModelFiles? {
-        guard let base = Bundle.main.resourceURL?.appendingPathComponent("Models") else { return nil }
-        return at(directory: base, profile: profile)
-    }
-
-    static func at(directory base: URL, profile: ModelProfile = .standard) -> ModelFiles? {
-        let files: ModelFiles
-        switch profile {
-        case .standard:
-            files = ModelFiles(selection: ModelSelection(profile),
-                noise: base.appendingPathComponent("dpdfnet2_48khz_hr.onnx"),
-                voxEnroll: base.appendingPathComponent("voxlock/enroll.onnx"),
-                voxChunk: base.appendingPathComponent("voxlock/chunk_int8.onnx"),
-                speaker: base.appendingPathComponent("speaker-campplus.onnx"))
-        case .lite:
-            let folder = base.appendingPathComponent("lite")
-            files = ModelFiles(selection: ModelSelection(profile),
-                noise: folder.appendingPathComponent("gtcrn_simple.onnx"),
-                voxEnroll: folder.appendingPathComponent("enroll_fp16.onnx"),
-                voxChunk: folder.appendingPathComponent("chunk_q8_mask.onnx"),
-                speaker: folder.appendingPathComponent("campplus_zh_en_fp16.onnx"))
-            guard files.hasSpeakerModel else { return nil }
-        }
-        guard [files.noise, files.voxEnroll, files.voxChunk].allSatisfy({
-            FileManager.default.isReadableFile(atPath: $0.path)
-        }) else { return nil }
-        return files
-    }
-
-    static func select(_ selection: ModelSelection, standard: ModelFiles?, lite: ModelFiles?) -> ModelFiles? {
-        func files(_ profile: ModelProfile) -> ModelFiles? { profile == .lite ? lite : standard }
-        guard let noise = files(selection.noise), let voice = files(selection.extraction),
-              let verification = files(selection.verification) else { return nil }
-        return ModelFiles(selection: selection, noise: noise.noise, voxEnroll: voice.voxEnroll,
-                          voxChunk: voice.voxChunk, speaker: verification.speaker)
-    }
-
-    var hasSpeakerModel: Bool { FileManager.default.isReadableFile(atPath: speaker.path) }
-}
+import VoiceIsolatorCore
 
 /// Each ring has exactly one writer and one reader. The voice thread is the
 /// only writer of the out ring, also while "Only my voice" is off.
@@ -169,6 +108,10 @@ final class Processor {
     private var captureBuffer: [Float] = []
     private var captureCompletion: (([Float]) -> Void)?
     private var captureProgress: ((Double) -> Void)?
+
+    // Voice-thread-owned reusable buffers (never accessed from other threads).
+    private var voiceWriteBuffer: [Float] = []
+    private var voiceZeroBuffer = [Float](repeating: 0, count: 4096)
 
     init(io: UnsafeMutablePointer<vi_io>, inputRate: Double, models: ModelFiles?, handsFree: Bool = false) {
         self.io = io
@@ -323,8 +266,9 @@ final class Processor {
 
         let readCapacity = 16384
         var readBuffer = [Float](repeating: 0, count: readCapacity)
-        var pending: [Float] = []
+        var pending = SampleQueue(compactThreshold: Self.rate)
         pending.reserveCapacity(Self.rate)
+        var zeroChunk = [Float](repeating: 0, count: 4096)
         var loadEMA = 0.0
         var worst = 0.0
 
@@ -341,7 +285,7 @@ final class Processor {
                 if o.enabled, o.removeNoise, noise == nil {
                     noise = models.flatMap(NoiseStage.init(models:))
                     if noise == nil {
-                        error = "Noise model could not be loaded."
+                        error = "降噪模型加载失败。"
                     }
                 }
                 if o.removeNoise != opts.removeNoise {
@@ -360,35 +304,58 @@ final class Processor {
             let n = vi_ring_read(io.pointee.in_ring, &readBuffer, readCapacity)
             if n == 0 { continue }
 
-            let raw = Array(readBuffer[0..<n])
             if let inResampler {
-                pending.append(contentsOf: inResampler.process(raw))
+                let converted = readBuffer.withUnsafeBufferPointer { buf in
+                    inResampler.process(buf.baseAddress!, count: n)
+                }
+                pending.append(contentsOf: converted)
             } else {
-                pending.append(contentsOf: raw)
+                pending.append(contentsOf: readBuffer[0..<n])
             }
 
             let chunk = opts.chunkMs * Self.rate / 1000
-            var consumed = 0
-            while pending.count - consumed >= chunk {
-                var out = Array(pending[consumed..<consumed + chunk])
-                consumed += chunk
-
+            while pending.count >= chunk {
+                var out = pending.popFirst(chunk)
                 let started = DispatchTime.now().uptimeNanoseconds
+                var sleeping = false
+
                 if opts.enabled, opts.removeNoise {
                     if let noise {
-                        if handsFree, case .wake(let preRoll) = inputStandby.step(out) {
-                            noise.reset()
-                            _ = noise.process(preRoll)
+                        if handsFree {
+                            switch inputStandby.step(out) {
+                            case .suspend:
+                                noise.reset()
+                                fallthrough
+                            case .sleep:
+                                sleeping = true
+                            case .wake(let preRoll):
+                                noise.reset()
+                                _ = noise.process(preRoll)
+                                out = noise.process(out)
+                            case .process:
+                                out = noise.process(out)
+                            }
+                        } else {
+                            out = noise.process(out)
                         }
-                        out = noise.process(out)
                     } else if opts.verifySpeaker {
-                        out = [Float](repeating: 0, count: chunk)
+                        sleeping = true
                     }
                 }
-                for index in out.indices {
-                    let value = out[index]
-                    out[index] = value.isFinite ? min(1, max(-1, value)) : 0
+
+                if sleeping {
+                    if zeroChunk.count < chunk {
+                        zeroChunk = [Float](repeating: 0, count: chunk)
+                    }
+                    zeroChunk.withUnsafeBufferPointer { buf in
+                        _ = vi_ring_write(voiceRing, buf.baseAddress, chunk)
+                    }
+                    voiceWakeup.signal()
+                    loadEMA *= 0.9
+                    continue
                 }
+
+                AudioDSP.sanitizeAndClampInPlace(&out)
                 // Enrollment records exactly what the voice model will hear.
                 feedCapture(out)
                 if !out.isEmpty {
@@ -399,7 +366,6 @@ final class Processor {
                 loadEMA = loadEMA * 0.9 + elapsed / (Double(chunk) / Double(Self.rate)) * 0.1
                 worst = max(worst, elapsed)
             }
-            pending.removeFirst(consumed)
 
             lock.lock()
             worstNoiseCall = worst
@@ -413,7 +379,7 @@ final class Processor {
     final class VoiceEngine {
         enum Source {
             case extractor(StreamingDenoiser)
-            case microphone(StreamResampler)
+            case microphone(Decimator3x)
         }
 
         let source: Source
@@ -429,14 +395,14 @@ final class Processor {
         func process(_ samples: [Float]) -> [Float] {
             switch source {
             case .extractor(let model): return model.process(samples, sampleRate: Processor.rate)
-            case .microphone(let converter): return converter.process(samples)
+            case .microphone(let decimator): return decimator.process(samples)
             }
         }
 
         func reset() {
             switch source {
             case .extractor(let model): model.reset()
-            case .microphone(let converter): converter.reset()
+            case .microphone(let decimator): decimator.reset()
             }
             upsampler.reset()
         }
@@ -463,15 +429,13 @@ final class Processor {
         guard let models, mode.needsSample, let up = StreamResampler(from: 16000, to: Double(rate)) else { return nil }
         let source: VoiceEngine.Source
         if mode.extracts {
-            guard let model = StreamingDenoiser.voiceIsolator(enrollModel: models.voxEnroll, chunkModel: models.voxChunk,
-                                                             threads: voiceModelThreads()),
-                  model.modelSampleRate == 16000, model.setVoiceSample(sample, sampleRate: rate) else { return nil }
-            let silence = [Float](repeating: 0, count: minVoiceChunkMs * rate / 1000)
-            for _ in 0..<4 { _ = model.process(silence, sampleRate: rate) }
+            guard let model = StreamingDenoiser.makeWarmedVoiceIsolator(
+                enrollModel: models.voxEnroll, chunkModel: models.voxChunk,
+                sample: sample, sampleRate: rate, threads: voiceModelThreads(),
+                warmupChunkSamples: minVoiceChunkMs * rate / 1000) else { return nil }
             source = .extractor(model)
         } else {
-            guard let down = StreamResampler(from: Double(rate), to: 16000) else { return nil }
-            source = .microphone(down)
+            source = .microphone(Decimator3x())
         }
         let verifier = mode.verifies ? SpeakerVerifier(model: models.speaker, sample: sample) : nil
         guard !mode.verifies || verifier != nil else { return nil }
@@ -495,7 +459,7 @@ final class Processor {
         var failedVersion = -1      // version whose model could not be loaded
         var fallback = false
         var retryAt = DispatchTime.distantFuture   // automatic retry after a fallback
-        var retryDoublings = 0                       // fallbacks since the wait reset
+        var retryDoublings = 0                     // fallbacks since the wait reset
         var activeSince: DispatchTime?
         var seenRetry = -1
         var pacedChunk = -1
@@ -506,7 +470,7 @@ final class Processor {
 
         let readCapacity = 16384
         var readBuffer = [Float](repeating: 0, count: readCapacity)
-        var pending: [Float] = []
+        var pending = SampleQueue(compactThreshold: Self.rate)
         pending.reserveCapacity(Self.rate)
         var loadEMA = 0.0
         var worst = 0.0
@@ -515,21 +479,41 @@ final class Processor {
             guard let result = verification.take(wait: wait) else { return }
             let samples = result.samples48k ?? engine.upsampler.process(result.samples)
             guard !samples.isEmpty else { return }
+
             lock.lock()
-            defer { lock.unlock() }
-            guard running, engineVersion == voiceSampleVersion, options.enabled, options.verifySpeaker,
-                  options.verificationThreshold == activeThreshold,
-                  options.verificationGateMode == activeGateMode else { return }
-            speakerScore = result.score
-            speakerAccepted = result.isOpen
-            let written = write(samples, gainDB: options.outputGainDB)
-            if handsFree && written > 0 {
-                if !result.samples.isEmpty && activity.detected(result.samples) {
-                    framesAfterSpeech = 0
-                } else {
-                    framesAfterSpeech? += written
+            let valid = running && engineVersion == voiceSampleVersion && options.enabled && options.verifySpeaker
+                && options.verificationThreshold == activeThreshold
+                && options.verificationGateMode == activeGateMode
+            let gainDB = options.outputGainDB
+            lock.unlock()
+            guard valid else { return }
+
+            // Prepare gained/soft-limited output and run speech detection outside
+            // `lock` so the noise thread and MainActor are never stalled by DSP work,
+            // then commit the fast ring write and `framesAfterSpeech` atomically
+            // under `lock` so `currentStats()` never observes `out_ring` ahead of
+            // `framesAfterSpeech` on silence.
+            AudioDSP.applyGain(samples, gainDB: gainDB, into: &voiceWriteBuffer)
+            let speechDetected = handsFree && !result.samples.isEmpty && activity.detected(result.samples)
+
+            lock.lock()
+            if running, engineVersion == voiceSampleVersion, options.enabled, options.verifySpeaker,
+               options.verificationThreshold == activeThreshold,
+               options.verificationGateMode == activeGateMode {
+                let written = voiceWriteBuffer.withUnsafeBufferPointer {
+                    vi_ring_write(io.pointee.out_ring, $0.baseAddress, $0.count)
+                }
+                speakerScore = result.score
+                speakerAccepted = result.isOpen
+                if handsFree && written > 0 {
+                    if speechDetected {
+                        framesAfterSpeech = 0
+                    } else {
+                        framesAfterSpeech? += written
+                    }
                 }
             }
+            lock.unlock()
         }
 
         while true {
@@ -638,7 +622,7 @@ final class Processor {
             // never reaches the limit and the backlog would sit in the ring.
             let queued = vi_ring_available(voiceRing)
             if Double(queued + pending.count) / Double(Self.rate) > Self.voiceBacklogLimitSeconds {
-                pending.removeAll(keepingCapacity: true)
+                pending.reset()
                 if opts.verifySpeaker {
                     verification.reset(mode: opts.verificationGateMode)
                     activity = VerifiedSpeech()
@@ -662,11 +646,9 @@ final class Processor {
             if pending.isEmpty { continue }
 
             if voiceActive, let engine {
-                var consumed = 0
                 var processed = 0
-                while pending.count - consumed >= chunk {
-                    let block = Array(pending[consumed..<consumed + chunk])
-                    consumed += chunk
+                while pending.count >= chunk {
+                    let block = pending.popFirst(chunk)
                     let started = DispatchTime.now().uptimeNanoseconds
                     if handsFree && opts.verifySpeaker {
                         switch standby.step(block) {
@@ -678,10 +660,13 @@ final class Processor {
                             recentWork.removeAll()
                             fallthrough
                         case .sleep:
+                            if voiceZeroBuffer.count < chunk {
+                                voiceZeroBuffer = [Float](repeating: 0, count: chunk)
+                            }
                             lock.lock()
                             speakerScore = nil
                             speakerAccepted = false
-                            let written = write([Float](repeating: 0, count: chunk), gainDB: 0)
+                            let written = writeSilence(count: chunk)
                             framesAfterSpeech? += written
                             lock.unlock()
                             loadEMA *= 0.9
@@ -711,7 +696,6 @@ final class Processor {
                     recentWork.append(elapsed)
                     if recentWork.count > Self.voiceSpeedWindowChunks { recentWork.removeFirst() }
                 }
-                pending.removeFirst(consumed)
                 lock.lock()
                 voiceChunks += processed
                 lock.unlock()
@@ -729,9 +713,13 @@ final class Processor {
                     lock.unlock()
                 }
             } else {
-                let output = opts.verifySpeaker ? [Float](repeating: 0, count: pending.count) : pending
-                write(output, gainDB: opts.enabled ? opts.outputGainDB : 0)
-                pending.removeAll(keepingCapacity: true)
+                if opts.verifySpeaker {
+                    writeSilence(count: pending.count)
+                } else {
+                    let passthrough = pending.popFirst(pending.count)
+                    write(passthrough, gainDB: opts.enabled ? opts.outputGainDB : 0)
+                }
+                pending.reset()
                 loadEMA *= 0.9
             }
 
@@ -745,9 +733,23 @@ final class Processor {
     @discardableResult
     private func write(_ samples: [Float], gainDB: Float) -> Int {
         guard !samples.isEmpty else { return 0 }
-        // Soft-limit instead of hard clipping so high gain never flat-tops peaks.
-        let out = StageAuditionPipeline.applyGain(samples, gainDB: gainDB)
-        return out.withUnsafeBufferPointer { vi_ring_write(io.pointee.out_ring, $0.baseAddress, $0.count) }
+        // Soft-limit into a reusable voice-thread buffer so high gain never
+        // flat-tops peaks and hot chunks do zero heap allocations.
+        AudioDSP.applyGain(samples, gainDB: gainDB, into: &voiceWriteBuffer)
+        return voiceWriteBuffer.withUnsafeBufferPointer {
+            vi_ring_write(io.pointee.out_ring, $0.baseAddress, $0.count)
+        }
+    }
+
+    @discardableResult
+    private func writeSilence(count: Int) -> Int {
+        guard count > 0 else { return 0 }
+        if voiceZeroBuffer.count < count {
+            voiceZeroBuffer = [Float](repeating: 0, count: count)
+        }
+        return voiceZeroBuffer.withUnsafeBufferPointer {
+            vi_ring_write(io.pointee.out_ring, $0.baseAddress, count)
+        }
     }
 
     /// Output cushion sized to the blocks that arrive in the out ring, plus
@@ -761,18 +763,7 @@ final class Processor {
         let prime = c * 2 + tenMs
         let target = c * 3 + tenMs
         let maxSamples = handsFree ? tenMs * 380 : c * 3 + tenMs * 12
-        // The output callback reads these while we write them. Order the
-        // stores so it never sees target above max (vi_io_pull_output also
-        // guards against that).
-        if maxSamples >= io.pointee.max_samples {
-            io.pointee.max_samples = maxSamples
-            io.pointee.target_samples = target
-            io.pointee.prime_samples = prime
-        } else {
-            io.pointee.prime_samples = prime
-            io.pointee.target_samples = target
-            io.pointee.max_samples = maxSamples
-        }
+        vi_io_set_pacing(io, prime, target, maxSamples)
     }
 
     /// Threads for the VoxLock model: up to 3, leaving two performance cores
@@ -813,86 +804,5 @@ final class Processor {
                 finished.1(finished.0)
             }
         }
-    }
-}
-
-/// Loaded VoxLock engines, shared by every `Processor` (there is a new one for
-/// each call). Loading takes seconds and competes with the live audio, so it
-/// happens once per voice sample, in-flight loads for the same sample are
-/// shared, and the app preloads at launch so calls start in voice mode.
-/// Keeps only the newest sample's engine. An engine is used by one voice
-/// thread at a time: a Processor's threads have stopped before the next starts.
-final class VoiceEngineCache {
-    static let shared = VoiceEngineCache()
-
-    struct Key: Hashable {
-        let sampleHash: Int
-        let selection: ModelSelection
-        var mode: VoiceMode
-    }
-
-    private let lock = NSLock()
-    private var current: (key: Key, engine: Processor.VoiceEngine)?
-    private var waiting: [Key: [(Processor.VoiceEngine?) -> Void]] = [:]
-    /// The sample asked for last: only its engine may be cached, so an older
-    /// load finishing late can't replace it, and a deleted one is never kept.
-    private var newestKey: Key?
-
-    static func key(for sample: [Float], selection: ModelSelection = ModelSelection(.standard), mode: VoiceMode = .verified) -> Key {
-        var hasher = Hasher()
-        hasher.combine(sample.count)
-        sample.withUnsafeBytes { hasher.combine(bytes: $0) }
-        return Key(sampleHash: hasher.finalize(), selection: selection, mode: mode)
-    }
-
-    func cached(key: Key) -> Processor.VoiceEngine? {
-        lock.lock()
-        defer { lock.unlock() }
-        return current?.key == key ? current?.engine : nil
-    }
-
-    /// Calls `completion` (on a background queue) with the engine for `key`,
-    /// loading it unless it is cached or already loading. Nil if it failed.
-    func load(key: Key, sample: [Float], models: ModelFiles?,
-              completion: @escaping (Processor.VoiceEngine?) -> Void) {
-        lock.lock()
-        newestKey = key
-        if let current, current.key == key {
-            let engine = current.engine
-            lock.unlock()
-            DispatchQueue.global(qos: .userInteractive).async { completion(engine) }
-            return
-        }
-        if waiting[key] != nil {
-            waiting[key]?.append(completion)
-            lock.unlock()
-            return
-        }
-        waiting[key] = [completion]
-        lock.unlock()
-
-        DispatchQueue.global(qos: .userInteractive).async { [self] in
-            let engine = Processor.loadVoiceEngine(sample: sample, models: models, mode: key.mode)
-            lock.lock()
-            if let engine, key == newestKey { current = (key, engine) }
-            let callbacks = waiting.removeValue(forKey: key) ?? []
-            lock.unlock()
-            callbacks.forEach { $0(engine) }
-        }
-    }
-
-    /// Drops the cached engine (the voice sample was deleted) and keeps any
-    /// load still running from caching its result.
-    func clear() {
-        lock.lock()
-        current = nil
-        newestKey = nil
-        lock.unlock()
-    }
-
-    /// Starts loading so the next call can begin in voice mode.
-    func preload(sample: [Float], models: ModelFiles?, mode: VoiceMode = .verified) {
-        let key = Self.key(for: sample, selection: models?.selection ?? ModelSelection(.standard), mode: mode)
-        load(key: key, sample: sample, models: models) { _ in }
     }
 }
